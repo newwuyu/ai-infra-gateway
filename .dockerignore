@@ -1,0 +1,13 @@
+.git
+.gitignore
+data
+tmp_smoke
+*.exe
+gw-runner-linux-*
+runners
+*.db
+*.db-shm
+*.db-wal
+*.key
+web/node_modules
+web/dist
