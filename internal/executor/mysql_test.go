@@ -253,3 +253,13 @@ func TestExecuteMySQLDupColumnsTruncationAndSchemaError(t *testing.T) {
 		t.Fatal("expected GetMySQLSchema to propagate SHOW COLUMNS error")
 	}
 }
+
+func TestSchemaFilterDatabaseCase(t *testing.T) {
+	blocked := []string{"Sales.secret"}
+	if isTableHidden("sales", "secret", nil, blocked) || !isTableHidden("Sales", "secret", nil, blocked) {
+		t.Fatal("schema filter conflated Sales and sales")
+	}
+	if !isTableHidden("sales", "orders", []string{"Sales.orders"}, nil) {
+		t.Fatal("foreign allowlist entry matched")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"ai-infra-gateway/internal/crypto"
 	"ai-infra-gateway/internal/db"
 	"ai-infra-gateway/internal/executor"
+	"ai-infra-gateway/internal/policy"
 	"ai-infra-gateway/internal/provision"
 	"ai-infra-gateway/internal/service"
 
@@ -24,7 +25,7 @@ type mysqlInstancePayload struct {
 	Host        string `json:"host" binding:"required"`
 	Port        int    `json:"port"`
 	AdminUser   string `json:"admin_user" binding:"required"`
-	DefaultDB   string `json:"default_db" binding:"required"`
+	DefaultDB   string `json:"default_db"`
 	Description string `json:"description"`
 	Secret      struct {
 		AdminPassword string `json:"admin_password"`
@@ -52,9 +53,15 @@ func (s *Server) listMySQLInstances(c *gin.Context) {
 func (s *Server) createMySQLInstance(c *gin.Context) {
 	var body mysqlInstancePayload
 	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请完整填写 MySQL 实例必填项（名称/地址/管理账号/默认数据库）"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请完整填写 MySQL 实例必填项（名称/地址/管理账号）"})
 		return
 	}
+	names, scopeErr := policy.InstanceDatabases(body.DefaultDB)
+	if scopeErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": scopeErr.Error()})
+		return
+	}
+	body.DefaultDB = strings.Join(names, ",")
 	env := strings.ToLower(strings.TrimSpace(body.Env))
 	if env == "" {
 		env = "dev"
@@ -107,12 +114,19 @@ func (s *Server) updateMySQLInstance(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "MySQL 实例不存在"})
 		return
 	}
-	var body mysqlInstancePayload
+	// An omitted scope preserves the current restriction. An explicit empty string clears it.
+	body := mysqlInstancePayload{DefaultDB: inst.DefaultDB}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数无效"})
 		return
 	}
 
+	names, scopeErr := policy.InstanceDatabases(body.DefaultDB)
+	if scopeErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": scopeErr.Error()})
+		return
+	}
+	body.DefaultDB = strings.Join(names, ",")
 	sec, rawSec, err := executor.DecryptMySQLAdminSecret(s.cipher, &inst)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "解密现有凭证失败"})
@@ -186,7 +200,7 @@ func (s *Server) updateMySQLInstance(c *gin.Context) {
 				Where("target_type = ? AND target_id = ? AND status IN ?", "mysql", inst.ID, []string{"pending", "approved"}).
 				Updates(map[string]any{
 					"status":  "expired",
-					"comment": "MySQL 实例地址或默认数据库已变更，原审批作废",
+					"comment": "MySQL 实例地址或数据库范围已变更，原审批作废",
 				}).Error; err != nil {
 				return err
 			}
@@ -304,4 +318,32 @@ func (s *Server) provisionMySQLInstance(c *gin.Context) {
 		"message":        res.Message,
 		"item":           inst,
 	})
+}
+
+func (s *Server) listInstanceDatabases(c *gin.Context) {
+	var inst db.MySQLInstance
+	if err := s.gdb.First(&inst, "id = ?", c.Param("id")).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "MySQL 实例不存在"})
+		return
+	}
+	if !inst.Ready {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请先完成实例纳管"})
+		return
+	}
+	if inst.DefaultDB != "" {
+		c.JSON(http.StatusOK, gin.H{"items": strings.Split(inst.DefaultDB, ",")})
+		return
+	}
+	sec, raw, err := executor.DecryptMySQLAdminSecret(s.cipher, &inst)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "解密凭证失败"})
+		return
+	}
+	defer crypto.ZeroBytes(raw)
+	names, err := provision.ListMySQLDatabases(c.Request.Context(), &inst, sec.AdminPassword)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "读取数据库列表失败"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": names})
 }

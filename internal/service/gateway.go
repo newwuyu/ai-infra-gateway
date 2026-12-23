@@ -127,14 +127,15 @@ func (g *Gateway) resetDenyCounter(agent *db.Agent) {
 }
 
 type AuthorizedTargetView struct {
-	Name        string `json:"name"`
-	Type        string `json:"type"` // ssh | mysql
-	Env         string `json:"env"`
-	Preset      string `json:"preset"`
-	DefaultDB   string `json:"default_db,omitempty"`
-	Description string `json:"description,omitempty"`
-	Mode        string `json:"mode,omitempty"`
-	LandlockABI int    `json:"landlock_abi,omitempty"`
+	Name             string   `json:"name"`
+	Type             string   `json:"type"` // ssh | mysql
+	Env              string   `json:"env"`
+	Preset           string   `json:"preset"`
+	AllowedDatabases []string `json:"allowed_databases,omitempty"`
+	DefaultDB        string   `json:"default_db,omitempty"`
+	Description      string   `json:"description,omitempty"`
+	Mode             string   `json:"mode,omitempty"`
+	LandlockABI      int      `json:"landlock_abi,omitempty"`
 }
 
 func (g *Gateway) ListInstances(agent *db.Agent) ([]AuthorizedTargetView, error) {
@@ -170,9 +171,17 @@ func (g *Gateway) ListInstances(agent *db.Agent) ([]AuthorizedTargetView, error)
 			if err := g.gdb.First(&m, "id = ?", p.TargetID).Error; err != nil || !m.Ready || g.Held("policy:"+p.ID) {
 				continue
 			}
+			rules, err := policy.ParseMySQLRules(p.RulesJSON)
+			if err != nil {
+				continue
+			}
+			names, err := rules.Databases(m.DefaultDB, true)
+			if err != nil {
+				continue
+			}
 			out = append(out, AuthorizedTargetView{
 				Name: m.Name, Type: "mysql", Env: m.Env, Preset: p.Preset,
-				DefaultDB: m.DefaultDB, Description: m.Description,
+				AllowedDatabases: names, DefaultDB: names[0], Description: m.Description,
 			})
 		}
 	}
@@ -321,6 +330,10 @@ func (g *Gateway) MySQLQuery(ctx context.Context, agent *db.Agent, in MySQLQuery
 	}
 
 	rules, err := policy.ParseMySQLRules(pol.RulesJSON)
+	if err != nil {
+		return nil, err
+	}
+	rules, err = rules.BindDatabases(inst.DefaultDB)
 	if err != nil {
 		return nil, err
 	}
@@ -699,8 +712,9 @@ type DryRunInput struct {
 func (g *Gateway) DryRun(in DryRunInput) (*policy.EvalResult, error) {
 	tType := strings.ToLower(strings.TrimSpace(in.TargetType))
 	rulesRaw := strings.TrimSpace(in.RulesJSON)
+	storedRules := rulesRaw == "" && in.AgentID != "" && in.TargetID != "" && tType != ""
 
-	if rulesRaw == "" && in.AgentID != "" && in.TargetID != "" && tType != "" {
+	if storedRules {
 		var pol db.Policy
 		if err := g.gdb.First(&pol, "agent_id = ? AND target_type = ? AND target_id = ?", in.AgentID, tType, in.TargetID).Error; err != nil {
 			return &policy.EvalResult{
@@ -717,6 +731,16 @@ func (g *Gateway) DryRun(in DryRunInput) (*policy.EvalResult, error) {
 		rules, err := policy.ParseMySQLRules(rulesRaw)
 		if err != nil {
 			return nil, fmt.Errorf("MySQL 规则无效: %w", err)
+		}
+		if storedRules {
+			var inst db.MySQLInstance
+			if err := g.gdb.First(&inst, "id = ?", in.TargetID).Error; err != nil {
+				return nil, err
+			}
+			rules, err = rules.BindDatabases(inst.DefaultDB)
+			if err != nil {
+				return nil, err
+			}
 		}
 		res := policy.EvaluateMySQL(in.Input, rules)
 		return &res, nil

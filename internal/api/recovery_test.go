@@ -140,8 +140,24 @@ func TestMySQLRecovery(t *testing.T) {
 			}
 			return &db.MySQLProvisionedSecret{ROUser: plan.ROUser, ROPass: "mock", RWUser: plan.RWUser, RWPass: "mock"}, nil
 		}
-		return s, h, token, body{"agent_id": a, "target_id": m, "target_type": "mysql", "rules_json": `{"allowed_statements":["SELECT","UPDATE"]}`}
+		return s, h, token, body{"agent_id": a, "target_id": m, "target_type": "mysql", "rules_json": `{"allowed_databases":["demo"],"allowed_statements":["SELECT","UPDATE"]}`}
 	}
+	t.Run("database selection required before provisioning", func(t *testing.T) {
+		s, h, token, payload := setup(t)
+		for _, scope := range []string{"demo,other", ""} {
+			if err := s.gdb.Model(&db.MySQLInstance{}).Where("id=?", payload["target_id"]).Update("default_db", scope).Error; err != nil {
+				t.Fatal(err)
+			}
+			payload["rules_json"] = `{"allowed_statements":["SELECT"]}`
+			if w := doJSON(h, "POST", base+"policies", token, payload); w.Code != 400 {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		}
+		payload["rules_json"] = `{"allowed_databases":["demo","other"],"allowed_statements":["SELECT","UPDATE"]}`
+		if w := doJSON(h, "POST", base+"policies", token, payload); w.Code != 201 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	})
 	existingPolicy := func(t *testing.T) (*Server, http.Handler, string, db.Policy, db.MySQLInstance) {
 		t.Helper()
 		s, h, token, payload := setup(t)
@@ -160,7 +176,7 @@ func TestMySQLRecovery(t *testing.T) {
 			calls++
 			return &db.MySQLProvisionedSecret{}, nil
 		}
-		w := doJSON(h, "PUT", base+"policies/"+p.ID, token, body{"rules_json": `{"allowed_statements":[],"approval_statements":[]}`})
+		w := doJSON(h, "PUT", base+"policies/"+p.ID, token, body{"rules_json": `{"allowed_databases":["demo"],"allowed_statements":[],"approval_statements":[]}`})
 		var current db.Policy
 		if w.Code != 400 || calls != 0 || s.gdb.First(&current, "id=?", p.ID).Error != nil || current.ProvisionedSecretEnc != p.ProvisionedSecretEnc {
 			t.Fatalf("empty grant status=%d remote calls=%d", w.Code, calls)
@@ -480,7 +496,7 @@ func TestMySQLRecovery(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		w = doJSON(h, "PUT", base+"policies/"+p.ID, token, body{"rules_json": `{"allowed_statements":["SELECT"]}`})
+		w = doJSON(h, "PUT", base+"policies/"+p.ID, token, body{"rules_json": `{"allowed_databases":["demo"],"allowed_statements":["SELECT"]}`})
 		var job db.PendingMySQLCleanup
 		if w.Code != 500 || calls != 2 || s.gdb.First(&job, "policy_id=?", p.ID).Error != nil || job.ROUser != ro || job.RWUser != rw || rw == "" {
 			t.Fatalf("incomplete compensation: status=%d calls=%d users=%q %q", w.Code, calls, job.ROUser, job.RWUser)

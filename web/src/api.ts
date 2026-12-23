@@ -117,6 +117,7 @@ export interface MaskRule {
 }
 
 export interface MySQLRules {
+  allowed_databases?: string[]
   allowed_statements: string[]
   approval_statements: string[]
   require_where_on_dml: boolean

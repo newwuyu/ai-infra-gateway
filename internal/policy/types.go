@@ -53,6 +53,7 @@ type PathRule struct {
 // Native table/DML isolation is enforced in the MySQL engine via auto-provisioned
 // least-privilege accounts (agw_ro_* / agw_rw_*).
 type MySQLRules struct {
+	AllowedDatabases   []string   `json:"allowed_databases,omitempty"`
 	AllowedStatements  []string   `json:"allowed_statements"`
 	ApprovalStatements []string   `json:"approval_statements"`
 	RequireWhereOnDML  bool       `json:"require_where_on_dml"`
@@ -166,7 +167,7 @@ func DefaultMySQLRWApprovalRules() MySQLRules {
 var reSafeMySQLTableIdent = regexp.MustCompile(`^[a-zA-Z0-9_$-]+$`)
 
 // ParseMySQLTableName parses and validates a bare (`orders`) or db-qualified
-// (`demo.orders` or `` `demo`.`orders` ``) MySQL table identifier.
+// (`demo.orders` or “ `demo`.`orders` “) MySQL table identifier.
 func ParseMySQLTableName(raw string) (dbPart, tblPart string, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -236,7 +237,7 @@ func normalizeMySQLTableList(label string, items []string) ([]string, error) {
 		if dbPart != "" {
 			canon = dbPart + "." + tblPart
 		}
-		key := strings.ToLower(canon)
+		key := dbPart + "." + strings.ToLower(tblPart)
 		if seen[key] {
 			continue
 		}

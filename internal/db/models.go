@@ -68,7 +68,7 @@ type MySQLInstance struct {
 	Host            string     `gorm:"size:255;not null" json:"host"`
 	Port            int        `gorm:"not null;default:3306" json:"port"`
 	AdminUser       string     `gorm:"size:128;not null" json:"admin_user"`
-	DefaultDB       string     `gorm:"size:128;not null" json:"default_db"`
+	DefaultDB       string     `gorm:"type:text;not null" json:"default_db"`
 	SecretEnc       string     `gorm:"type:text" json:"-"`
 	SecretMeta      string     `gorm:"type:text" json:"secret_meta"`
 	ServerVersion   string     `gorm:"size:128" json:"server_version"`
@@ -209,7 +209,7 @@ type PendingMySQLCleanup struct {
 	Host         string    `gorm:"size:255;not null" json:"host"`
 	Port         int       `gorm:"not null" json:"port"`
 	AdminUser    string    `gorm:"size:128;not null" json:"admin_user"`
-	DefaultDB    string    `gorm:"size:128;not null" json:"default_db"`
+	DefaultDB    string    `gorm:"type:text;not null" json:"default_db"`
 	SecretEnc    string    `gorm:"type:text;not null" json:"-"`
 	PolicyID     string    `gorm:"size:36;not null" json:"policy_id"`
 	ROUser       string    `gorm:"size:64" json:"ro_user"`

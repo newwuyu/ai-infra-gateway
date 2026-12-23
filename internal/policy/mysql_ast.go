@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,13 +29,16 @@ var systemSchemas = map[string]bool{
 	"sys":                true,
 }
 
+const showTablePrefix = `(?is)^show\s+(?:full\s+)?(?:create\s+table|(?:columns|fields|index|keys|indexes)\s+(?:from|in))\s+`
+
 var (
-	reLeadingComment = regexp.MustCompile(`^(?:\s+|/\*.*?\*/|--[^\n]*\n|#[^\n]*\n)*`)
-	reExplainPrefix  = regexp.MustCompile(`(?is)^(explain\s+(?:extended\s+|analyze\s+|format\s*=\s*(?:json|traditional|tree)\s+)?)(.+)$`)
-	reDescPrefix     = regexp.MustCompile(`(?is)^(?:describe|desc)\s+([a-zA-Z0-9_.\x60]+)\s*;?\s*$`)
-	reShowTableRef   = regexp.MustCompile(`(?is)^show\s+(?:full\s+)?(?:create\s+table|columns\s+(?:from|in)|index\s+(?:from|in)|keys\s+(?:from|in)|indexes\s+(?:from|in))\s+([a-zA-Z0-9_.\x60]+)`)
-	reShowFromDB     = regexp.MustCompile(`(?is)\b(?:from|in)\s+([a-zA-Z0-9_\x60]+)\s*$`)
-	reIntoOutfile    = regexp.MustCompile(`(?is)\binto\s+(outfile|dumpfile)\b`)
+	reLeadingComment  = regexp.MustCompile(`^(?:\s+|/\*.*?\*/|--[^\n]*\n|#[^\n]*\n)*`)
+	reExplainPrefix   = regexp.MustCompile(`(?is)^(explain\s+(?:extended\s+|analyze\s+|format\s*=\s*(?:json|traditional|tree)\s+)?)(.+)$`)
+	reDescPrefix      = regexp.MustCompile(`(?is)^(?:describe|desc)\s+([a-zA-Z0-9_.\x60]+)\s*;?\s*$`)
+	reShowTablePrefix = regexp.MustCompile(showTablePrefix)
+	reShowTableRef    = regexp.MustCompile(showTablePrefix + `([a-zA-Z0-9_$.\x60-]+)(?:\s+(?:from|in)\s+([a-zA-Z0-9_$\x60-]+))?(?:\s+(?:like|where)\s+.+)?\s*$`)
+	reShowFromDB      = regexp.MustCompile(`(?is)^show\s+(?:(?:full\s+)?tables|table\s+status)\s+(?:from|in)\s+([a-zA-Z0-9_$\x60-]+)(?:\s|$)`)
+	reIntoOutfile     = regexp.MustCompile(`(?is)\binto\s+(outfile|dumpfile)\b`)
 )
 
 func checkTableAccess(qual string, rules MySQLRules) (string, string) {
@@ -46,6 +50,14 @@ func checkTableAccess(qual string, rules MySQLRules) (string, string) {
 		schema := strings.ToLower(strings.SplitN(cleaned, ".", 2)[0])
 		if systemSchemas[schema] {
 			return "mysql.system_schema_blocked", fmt.Sprintf("禁止访问系统库 %q", cleaned)
+		}
+	}
+	if len(rules.AllowedDatabases) > 0 {
+		db, _ := parseTableLoose(cleaned)
+		if db == "" {
+			cleaned = rules.AllowedDatabases[0] + "." + cleaned
+		} else if !slices.Contains(rules.AllowedDatabases, db) {
+			return "mysql.database_not_allowed", fmt.Sprintf("未授权数据库 %q", db)
 		}
 	}
 	if isBlockedTable(cleaned, rules.BlockedTables) {
@@ -130,8 +142,21 @@ func EvaluateMySQL(rawSQL string, rules MySQLRules) EvalResult {
 	}
 
 	// Enforce table/schema checks on SHOW CREATE TABLE / SHOW COLUMNS / SHOW INDEX / SHOW ... FROM <db>.
-	if m := reShowTableRef.FindStringSubmatch(stripped); len(m) == 2 {
-		tbl := cleanTableName(m[1])
+	if reShowTablePrefix.MatchString(stripped) {
+		m := reShowTableRef.FindStringSubmatch(stripped)
+		if m == nil {
+			return EvalResult{Decision: DecisionDeny, RuleHit: "mysql.invalid_table", Reason: "无法确定 SHOW 的目标表", StatementType: "SHOW"}
+		}
+		db, tbl, err := ParseMySQLTableName(m[1])
+		if err != nil || (db != "" && m[2] != "") {
+			return EvalResult{Decision: DecisionDeny, RuleHit: "mysql.invalid_table", Reason: "SHOW 表名无效或重复指定数据库", StatementType: "SHOW"}
+		}
+		if m[2] != "" {
+			db = cleanTableName(m[2])
+		}
+		if db != "" {
+			tbl = db + "." + tbl
+		}
 		if hit, reason := checkTableAccess(tbl, rules); hit != "" {
 			return EvalResult{
 				Decision:      DecisionDeny,
@@ -143,16 +168,17 @@ func EvaluateMySQL(rawSQL string, rules MySQLRules) EvalResult {
 		}
 		return finalizeMySQLDecision("SHOW", stripped, []string{tbl}, false, rules)
 	}
-	if strings.HasPrefix(strings.ToUpper(stripped), "SHOW ") && rules.BlockSystemSchemas {
-		if m := reShowFromDB.FindStringSubmatch(stripped); len(m) == 2 {
-			dbName := strings.ToLower(cleanTableName(m[1]))
-			if systemSchemas[dbName] {
-				return EvalResult{
-					Decision:      DecisionDeny,
-					RuleHit:       "mysql.system_schema_blocked",
-					Reason:        fmt.Sprintf("禁止查看系统库 %q 元数据", dbName),
-					StatementType: "SHOW",
-				}
+	if m := reShowFromDB.FindStringSubmatch(stripped); len(m) == 2 {
+		dbName := cleanTableName(m[1])
+		if len(rules.AllowedDatabases) > 0 && !slices.Contains(rules.AllowedDatabases, dbName) {
+			return EvalResult{Decision: DecisionDeny, RuleHit: "mysql.database_not_allowed", Reason: "未授权数据库 " + dbName, StatementType: "SHOW"}
+		}
+		if rules.BlockSystemSchemas && systemSchemas[strings.ToLower(dbName)] {
+			return EvalResult{
+				Decision:      DecisionDeny,
+				RuleHit:       "mysql.system_schema_blocked",
+				Reason:        fmt.Sprintf("禁止查看系统库 %q 元数据", dbName),
+				StatementType: "SHOW",
 			}
 		}
 	}
@@ -199,6 +225,9 @@ func EvaluateMySQL(rawSQL string, rules MySQLRules) EvalResult {
 	var deniedHit, deniedReason string
 	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
 		switch n := node.(type) {
+		case *sqlparser.ColName, *sqlparser.StarExpr:
+			// Column qualifiers are table aliases, not additional table references.
+			return false, nil
 		case sqlparser.TableName:
 			name := strings.TrimSpace(n.Name.String())
 			if name != "" {
@@ -452,11 +481,11 @@ func cleanTableName(s string) string {
 
 func parseTableLoose(raw string) (dbPart, tblPart string) {
 	if db, tbl, err := ParseMySQLTableName(raw); err == nil {
-		return strings.ToLower(db), strings.ToLower(tbl)
+		return db, strings.ToLower(tbl)
 	}
 	s := strings.TrimSpace(raw)
 	if idx := strings.LastIndex(s, "."); idx >= 0 {
-		return strings.ToLower(cleanTableName(s[:idx])), strings.ToLower(cleanTableName(s[idx+1:]))
+		return cleanTableName(s[:idx]), strings.ToLower(cleanTableName(s[idx+1:]))
 	}
 	return "", strings.ToLower(cleanTableName(s))
 }

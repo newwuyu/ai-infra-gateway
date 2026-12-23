@@ -26,13 +26,13 @@ import (
 )
 
 type Server struct {
-	gdb            *gorm.DB
-	cipher         *crypto.Cipher
-	jwtSecret      []byte
-	approval       *approval.Service
-	gw             *service.Gateway
-	mcpSrv         *mcp.Server
-	webFS          fs.FS
+	gdb              *gorm.DB
+	cipher           *crypto.Cipher
+	jwtSecret        []byte
+	approval         *approval.Service
+	gw               *service.Gateway
+	mcpSrv           *mcp.Server
+	webFS            fs.FS
 	runnerFetcher    func(arch string) ([]byte, error)
 	sshProvisioner   func(context.Context, *db.SSHHost, *db.SSHHostSecret, func(string) ([]byte, error)) (*provision.SSHProvisionResult, error)
 	sshRunnerChecker func(context.Context, *db.SSHHost, *db.SSHHostSecret) (*landlock.CheckResult, error)
@@ -40,7 +40,7 @@ type Server struct {
 	mysqlDropper     func(context.Context, *db.MySQLInstance, string, string) error
 	mysqlUserDropper func(context.Context, *db.MySQLInstance, string, []string) error
 	trustedProxies   []string
-	jwtTTL         time.Duration
+	jwtTTL           time.Duration
 
 	loginMu    sync.Mutex
 	loginFails map[string][]time.Time
@@ -50,22 +50,22 @@ type Server struct {
 
 func NewServer(gdb *gorm.DB, cipher *crypto.Cipher, jwtSecret []byte, appSvc *approval.Service, gw *service.Gateway, webFS fs.FS) *Server {
 	return &Server{
-		gdb:            gdb,
-		cipher:         cipher,
-		jwtSecret:      jwtSecret,
-		approval:       appSvc,
-		gw:             gw,
-		mcpSrv:         mcp.NewServer(gw),
-		webFS:          webFS,
+		gdb:              gdb,
+		cipher:           cipher,
+		jwtSecret:        jwtSecret,
+		approval:         appSvc,
+		gw:               gw,
+		mcpSrv:           mcp.NewServer(gw),
+		webFS:            webFS,
 		runnerFetcher:    webui.RunnerBinary,
 		sshProvisioner:   provision.ProvisionSSHHost,
 		sshRunnerChecker: provision.CheckSSHHostRunner,
 		mysqlSyncer:      provision.SyncMySQLPolicyUsers,
 		mysqlUserDropper: provision.DropMySQLUsers,
 		trustedProxies:   []string{"127.0.0.1", "::1"},
-		jwtTTL:         8 * time.Hour,
-		loginFails:     make(map[string][]time.Time),
-		resLocks:       make(map[string]*sync.Mutex),
+		jwtTTL:           8 * time.Hour,
+		loginFails:       make(map[string][]time.Time),
+		resLocks:         make(map[string]*sync.Mutex),
 	}
 }
 
@@ -208,6 +208,7 @@ func (s *Server) Router() *gin.Engine {
 
 			// Dedicated MySQL Instances (mandatory GRANT capability admission)
 			authed.GET("/mysql-instances", s.listMySQLInstances)
+			authed.GET("/mysql-instances/:id/databases", s.listInstanceDatabases)
 			authed.POST("/mysql-instances", s.createMySQLInstance)
 			authed.PUT("/mysql-instances/:id", s.updateMySQLInstance)
 			authed.DELETE("/mysql-instances/:id", s.deleteMySQLInstance)

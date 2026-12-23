@@ -755,8 +755,8 @@ func (s *Server) syncAndEncryptPolicyMySQL(ctx context.Context, inst *db.MySQLIn
 	if err != nil {
 		return "", "", "", "", "", http.StatusBadRequest, "解析 MySQL 策略规则失败: " + err.Error()
 	}
-	if err := policy.ValidateMySQLTablesForDB(inst.DefaultDB, mysqlRules); err != nil {
-		return "", "", "", "", "", http.StatusBadRequest, "表权限规则校验失败: " + err.Error()
+	if _, err := mysqlRules.Databases(inst.DefaultDB, false); err != nil {
+		return "", "", "", "", "", http.StatusBadRequest, "数据库或表权限校验失败: " + err.Error()
 	}
 	adminSec, rawAdmin, err := executor.DecryptMySQLAdminSecret(s.cipher, inst)
 	if err != nil {

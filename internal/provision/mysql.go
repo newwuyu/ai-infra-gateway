@@ -63,10 +63,7 @@ func policyShortID(policyID string) string {
 }
 
 func openAdminDB(ctx context.Context, inst *db.MySQLInstance, adminPass string) (*sql.DB, error) {
-	if !reSafeMySQLIdent.MatchString(inst.DefaultDB) {
-		return nil, fmt.Errorf("非法的默认数据库名: %q", inst.DefaultDB)
-	}
-	dsn := buildDSN(inst.Host, inst.Port, inst.AdminUser, adminPass, inst.DefaultDB, 10*time.Second)
+	dsn := buildDSN(inst.Host, inst.Port, inst.AdminUser, adminPass, "", 10*time.Second)
 	conn, err := sql.Open(mysqlDriverName, dsn)
 	if err != nil {
 		return nil, errors.New(crypto.RedactSecrets(err.Error(), adminPass))
@@ -82,8 +79,9 @@ func openAdminDB(ctx context.Context, inst *db.MySQLInstance, adminPass string) 
 // ProvisionMySQLInstance verifies connectivity, default_db existence, and that AdminUser
 // has CREATE USER / GRANT / DROP USER privileges required for native per-policy isolation.
 func ProvisionMySQLInstance(ctx context.Context, inst *db.MySQLInstance, adminPass string) (*MySQLProvisionResult, error) {
-	if strings.TrimSpace(inst.DefaultDB) == "" {
-		return nil, errors.New("MySQL 实例必须指定 default_db（用于按库/表精确授权）")
+	names, err := policy.InstanceDatabases(inst.DefaultDB)
+	if err != nil {
+		return nil, err
 	}
 	pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -113,9 +111,13 @@ func ProvisionMySQLInstance(ctx context.Context, inst *db.MySQLInstance, adminPa
 	if _, err := conn.ExecContext(pctx, createSQL); err != nil {
 		return nil, fmt.Errorf("目标 MySQL 管理账号缺少 CREATE USER 权限（无法纳管）: %s", crypto.RedactSecrets(err.Error(), adminPass, probePass))
 	}
-	grantSQL := fmt.Sprintf("GRANT SELECT ON `%s`.* TO '%s'@'%%'", inst.DefaultDB, probeUser)
-	if _, err := conn.ExecContext(pctx, grantSQL); err != nil {
-		return nil, fmt.Errorf("目标 MySQL 管理账号缺少 GRANT 权限（无法纳管）: %s", crypto.RedactSecrets(err.Error(), adminPass, probePass))
+	for _, name := range names {
+		if _, err := conn.ExecContext(pctx, "USE `"+name+"`"); err != nil {
+			return nil, fmt.Errorf("无法访问数据库 %q", name)
+		}
+		if err := grantOnScope(pctx, conn, name, probeUser, []string{"SELECT"}, nil, false); err != nil {
+			return nil, fmt.Errorf("数据库 %q 授权检测失败: %s", name, crypto.RedactSecrets(err.Error(), adminPass, probePass))
+		}
 	}
 	if _, err := conn.ExecContext(pctx, fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", probeUser)); err != nil {
 		return nil, fmt.Errorf("目标 MySQL 管理账号缺少 DROP USER 权限: %s", crypto.RedactSecrets(err.Error(), adminPass))
@@ -124,7 +126,7 @@ func ProvisionMySQLInstance(ctx context.Context, inst *db.MySQLInstance, adminPa
 	return &MySQLProvisionResult{
 		ServerVersion: version,
 		LatencyMs:     time.Since(start).Milliseconds(),
-		Message:       fmt.Sprintf("纳管成功：MySQL %s，已确认库 `%s` 及自动建号/授权权限", version, inst.DefaultDB),
+		Message:       fmt.Sprintf("纳管成功：MySQL %s，已检测建号和回收权限，授权范围将在策略同步时核验", version),
 	}, nil
 }
 
@@ -341,6 +343,18 @@ func ensureUser(ctx context.Context, conn *sql.DB, user, pass string) error {
 func grantOnScope(ctx context.Context, conn *sql.DB, defaultDB, user string, privs []string, tables []string, perTable bool) error {
 	privClause := strings.Join(privs, ", ")
 	if !perTable {
+		// MySQL interprets underscores as wildcards in schema grants unless partial_revokes is enabled.
+		if strings.Contains(defaultDB, "_") {
+			var key, value string
+			err := conn.QueryRowContext(ctx, "SHOW VARIABLES LIKE 'partial_revokes'").Scan(&key, &value)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if value != "ON" {
+				defaultDB = strings.ReplaceAll(defaultDB, "_", `\_`)
+			}
+		}
+
 		_, err := conn.ExecContext(ctx, fmt.Sprintf("GRANT %s ON `%s`.* TO '%s'@'%%'", privClause, defaultDB, user))
 		return err
 	}
@@ -348,6 +362,27 @@ func grantOnScope(ctx context.Context, conn *sql.DB, defaultDB, user string, pri
 		if _, err := conn.ExecContext(ctx, fmt.Sprintf("GRANT %s ON `%s`.`%s` TO '%s'@'%%'", privClause, defaultDB, tbl, user)); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// Case-only variants can be distinct on Linux, but their native grants
+// would combine on servers that fold database names.
+func checkDatabaseCase(names []string, readMode func() (int, error)) error {
+	seen := make(map[string]string, len(names))
+	for _, name := range names {
+		key := strings.ToLower(name)
+		if previous, ok := seen[key]; ok {
+			mode, err := readMode()
+			if err != nil {
+				return fmt.Errorf("无法确认 MySQL 库名大小写设置: %w", err)
+			}
+			if mode != 0 {
+				return fmt.Errorf("当前 MySQL 不区分库名大小写，不能同时授权 %q 和 %q", previous, name)
+			}
+			return nil
+		}
+		seen[key] = name
 	}
 	return nil
 }
@@ -371,11 +406,40 @@ func SyncMySQLPolicyUsers(ctx context.Context, inst *db.MySQLInstance, adminPass
 	}
 	defer conn.Close()
 
-	tables, perTable, err := resolveGrantTables(sctx, conn, inst.DefaultDB, rules)
+	names, err := rules.Databases(inst.DefaultDB, true)
 	if err != nil {
 		return nil, err
 	}
-
+	if err := checkDatabaseCase(names, func() (int, error) {
+		var mode int
+		err := conn.QueryRowContext(sctx, "SELECT @@lower_case_table_names").Scan(&mode)
+		return mode, err
+	}); err != nil {
+		return nil, err
+	}
+	type scope struct {
+		name     string
+		tables   []string
+		perTable bool
+	}
+	var scopes []scope
+	for _, name := range names {
+		if _, err := conn.ExecContext(sctx, "USE `"+name+"`"); err != nil {
+			return nil, fmt.Errorf("无法访问数据库 %q", name)
+		}
+		local := rules.ForDatabase(name)
+		if len(rules.AllowedTables) > 0 && len(local.AllowedTables) == 0 {
+			return nil, fmt.Errorf("白名单未包含数据库 %q 的表", name)
+		}
+		tables, perTable, err := resolveGrantTables(sctx, conn, name, local)
+		if err != nil {
+			return nil, err
+		}
+		if perTable && len(tables) == 0 {
+			return nil, fmt.Errorf("数据库 %q 没有可授权的表", name)
+		}
+		scopes = append(scopes, scope{name, tables, perTable})
+	}
 	out := &db.MySQLProvisionedSecret{}
 
 	roPrivs := roPrivileges(rules)
@@ -397,8 +461,8 @@ func SyncMySQLPolicyUsers(ctx context.Context, inst *db.MySQLInstance, adminPass
 		if err := ensureUser(sctx, conn, roUser, roPass); err != nil {
 			return nil, fmt.Errorf("配置专属只读账号 %s 失败: %s", roUser, crypto.RedactSecrets(err.Error(), adminPass, roPass))
 		}
-		if !perTable || len(tables) > 0 {
-			if err := grantOnScope(sctx, conn, inst.DefaultDB, roUser, roPrivs, tables, perTable); err != nil {
+		for _, sc := range scopes {
+			if err := grantOnScope(sctx, conn, sc.name, roUser, roPrivs, sc.tables, sc.perTable); err != nil {
 				return nil, fmt.Errorf("授予只读账号权限失败: %s", crypto.RedactSecrets(err.Error(), adminPass, roPass))
 			}
 		}
@@ -424,8 +488,8 @@ func SyncMySQLPolicyUsers(ctx context.Context, inst *db.MySQLInstance, adminPass
 		if err := ensureUser(sctx, conn, rwUser, rwPass); err != nil {
 			return nil, fmt.Errorf("配置专属读写账号 %s 失败: %s", rwUser, crypto.RedactSecrets(err.Error(), adminPass, rwPass))
 		}
-		if !perTable || len(tables) > 0 {
-			if err := grantOnScope(sctx, conn, inst.DefaultDB, rwUser, dmlPrivs, tables, perTable); err != nil {
+		for _, sc := range scopes {
+			if err := grantOnScope(sctx, conn, sc.name, rwUser, dmlPrivs, sc.tables, sc.perTable); err != nil {
 				return nil, fmt.Errorf("授予读写账号权限失败: %s", crypto.RedactSecrets(err.Error(), adminPass, rwPass))
 			}
 		}
@@ -509,4 +573,31 @@ func DropMySQLUsers(ctx context.Context, inst *db.MySQLInstance, adminPass strin
 		RWUser:   rwUser,
 		Err:      errors.Join(errs...),
 	}
+}
+
+// ListMySQLDatabases returns names visible to the instance administrator.
+func ListMySQLDatabases(ctx context.Context, inst *db.MySQLInstance, pass string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conn, err := openAdminDB(ctx, inst, pass)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	rows, err := conn.QueryContext(ctx, "SHOW DATABASES")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		if reSafeMySQLIdent.MatchString(name) {
+			names = append(names, name)
+		}
+	}
+	return names, rows.Err()
 }

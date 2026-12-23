@@ -69,6 +69,7 @@ function assertStringArray(val: any, field: string) {
 function validateMySQLRulesShape(obj: any) {
   assertStringArray(obj.allowed_statements, 'allowed_statements')
   assertStringArray(obj.approval_statements, 'approval_statements')
+  assertStringArray(obj.allowed_databases, 'allowed_databases')
   assertStringArray(obj.allowed_tables, 'allowed_tables')
   assertStringArray(obj.blocked_tables, 'blocked_tables')
   for (const bf of ['require_where_on_dml', 'block_system_schemas']) {
@@ -219,7 +220,7 @@ export const AgentsPoliciesPage: React.FC = () => {
       id: m.id,
       name: m.name,
       ready: m.ready,
-      detail: m.ready ? m.default_db : '未纳管',
+      detail: m.ready ? m.default_db || '所有库' : '未纳管',
     })),
   ]
 
@@ -250,6 +251,21 @@ export const AgentsPoliciesPage: React.FC = () => {
 
   const selectedAgent = agents.find((a) => a.id === selectedAgentId)
   const selectedTarget = targets.find((t) => `${t.type}:${t.id}` === selectedKey)
+  const instance = selectedTarget?.type === 'mysql' ? mysqlInsts.find((m) => m.id === selectedTarget.id) : undefined
+  const [discovery, setDiscovery] = useState<{ id: string; names: string[] }>()
+  const discoverId = instance?.ready && !instance.default_db ? instance.id : ''
+  useEffect(() => {
+    let active = true
+    setDiscovery(undefined)
+    if (discoverId) {
+      apiFetch<{ items: string[] }>(`/mysql-instances/${discoverId}/databases`)
+        .then(({ items }) => { if (active) setDiscovery({ id: discoverId, names: items }) })
+        .catch(() => { if (active) setDiscovery({ id: discoverId, names: [] }) })
+    }
+    return () => { active = false }
+  }, [discoverId])
+  const dbOptions = instance?.default_db ? instance.default_db.split(',') : discovery?.id === discoverId ? discovery.names : []
+  const chosenDBs = mysqlDraft?.allowed_databases || []
   const draftSignature = selectedTarget?.type === 'mysql' ? JSON.stringify(mysqlDraft) : JSON.stringify(sshDraft)
   useEffect(() => {
     dryRunSeq.current += 1
@@ -296,6 +312,17 @@ export const AgentsPoliciesPage: React.FC = () => {
         }
         if (selectedTarget.type === 'mysql') {
           validateMySQLRulesShape(parsed)
+          if (!parsed.allowed_databases && instance?.default_db && dbOptions.length === 1 && activePolicy.enabled) {
+            const db = dbOptions[0]
+            parsed.allowed_databases = [db]
+            // Preserve the scope of qualified legacy entries when saving the upgraded policy.
+            for (const field of ['allowed_tables', 'blocked_tables']) {
+              parsed[field] = (parsed[field] || []).map((entry: string) => {
+                const [name, table] = entry.split('.')
+                return table && name.toLowerCase() === db.toLowerCase() ? db + '.' + table : entry
+              })
+            }
+          }
           setMysqlDraft(parsed)
           setDryInput('SELECT * FROM orders LIMIT 500')
         } else {
@@ -379,7 +406,7 @@ export const AgentsPoliciesPage: React.FC = () => {
     setDraftPreset(presetKey)
     const clone = JSON.parse(JSON.stringify(presets[presetKey]))
     if (selectedTarget.type === 'mysql') {
-      setMysqlDraft(clone)
+      setMysqlDraft({ ...clone, allowed_databases: chosenDBs })
       setSshDraft(null)
     } else {
       setSshDraft(clone)
@@ -399,6 +426,10 @@ export const AgentsPoliciesPage: React.FC = () => {
     }
     if (hasPendingDrafts) {
       setPolicyErr('存在未提交的标签草稿（请先按回车或点击「添加」确认），已阻止保存')
+      return
+    }
+    if (selectedTarget.type === 'mysql' && draftEnabled && !chosenDBs.length) {
+      setPolicyErr('请至少选择一个授权数据库')
       return
     }
     setSavingPolicy(true)
@@ -703,6 +734,27 @@ export const AgentsPoliciesPage: React.FC = () => {
                     <button onClick={() => applyPreset('mysql_ro')} className="rounded-md border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-50">纯只读（推荐排障）</button>
                     <button onClick={() => applyPreset('mysql_rw_approval')} className="rounded-md border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-50">只读 + 增删改需审批</button>
                   </div>
+                  <fieldset className="space-y-2 text-xs text-slate-700">
+                    <legend className="font-semibold">授权数据库（必选，可多选）</legend>
+                    {discoverId && discovery?.id !== discoverId ? <p>正在读取数据库列表…</p> : dbOptions.length ? (
+                      <div className="flex max-h-48 overflow-auto flex-wrap gap-3">
+                        {Array.from(new Set([...dbOptions, ...chosenDBs])).map((name) => (
+                          <label key={name} className="flex items-center gap-1">
+                            <input type="checkbox" checked={chosenDBs.includes(name)}
+                              onChange={(e) => setMysqlDraft({ ...mysqlDraft, allowed_databases: e.target.checked
+                                ? [...chosenDBs, name] : chosenDBs.filter((d) => d !== name) })} />
+                            {name}{!dbOptions.includes(name) && <span className="text-rose-600">已超出范围，请取消</span>}
+                          </label>
+                        ))}
+                      </div>
+                    ) : (
+                      <TagInput values={chosenDBs} color="indigo" placeholder="暂无可选列表，请输入数据库名并按回车添加"
+                        resetKey={`${selectedAgentId}:${selectedKey}`}
+                        onDraftChange={(d) => setTagDraft('allowed_databases', d)}
+                        onChange={(v) => setMysqlDraft({ ...mysqlDraft, allowed_databases: v })} />
+                    )}
+                    <p className="text-slate-500">首个选中的库为默认库{chosenDBs.length ? `（${chosenDBs[0]}）` : ''}。表名适用于所有已选库，可用 库名.表名 限定单库。</p>
+                  </fieldset>
 
                   <div className="rounded-xl border border-slate-200 overflow-hidden">
                     <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
@@ -761,7 +813,7 @@ export const AgentsPoliciesPage: React.FC = () => {
                     </div>
                     {(mysqlDraft.allowed_tables || []).length === 0 && (mysqlDraft.blocked_tables || []).length === 0 && (
                       <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-1.5 text-[11px] text-amber-800">
-                        当前白名单与黑名单均为空：保存后将对默认数据库内的<strong>全部表</strong>生效（<code>db.*</code>）。如需限制单表，请在上方添加并确认表名标签。
+                        当前白名单与黑名单均为空：保存后将对所有已选数据库内的<strong>全部表</strong>生效（<code>db.*</code>）。如需限制单表，请在上方添加并确认表名标签。
                       </div>
                     )}
                   </div>

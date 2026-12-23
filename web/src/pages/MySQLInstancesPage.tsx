@@ -128,7 +128,7 @@ export const MySQLInstancesPage: React.FC<MySQLInstancesPageProps> = ({ onChange
         host,
         port: Number(port),
         admin_user: adminUser,
-        default_db: defaultDB,
+        default_db: defaultDB.replace(/，/g, ',').trim(),
         description,
         secret: { admin_password: adminPassword },
       }
@@ -195,7 +195,7 @@ export const MySQLInstancesPage: React.FC<MySQLInstancesPageProps> = ({ onChange
         <div>
           <h2 className="text-lg font-semibold text-slate-900">MySQL 实例管理（原生 GRANT 最小权限隔离）</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            录入具备建号/授权权限的管理账号并指定默认库；每次为 Agent 绑定策略时，网关自动在目标 MySQL 创建专属 <code>agw_ro_*</code> / <code>agw_rw_*</code> 账号并精确 <code>GRANT</code>，解绑自动 <code>DROP USER</code>。
+            录入具备建号/授权权限的管理账号，可限定数据库范围，留空允许从所有库中授权；每次为 Agent 绑定策略时，网关自动在目标 MySQL 创建专属 <code>agw_ro_*</code> / <code>agw_rw_*</code> 账号并精确 <code>GRANT</code>，解绑自动 <code>DROP USER</code>。
           </p>
         </div>
         <button
@@ -283,7 +283,7 @@ export const MySQLInstancesPage: React.FC<MySQLInstancesPageProps> = ({ onChange
                         </span>
                       </div>
                       <p className="text-xs text-slate-500 font-mono mt-0.5">
-                        管理: {m.admin_user}@{m.host}:{m.port} / <span className="text-indigo-600">{m.default_db}</span>
+                        管理: {m.admin_user}@{m.host}:{m.port} / <span className="text-indigo-600">{m.default_db || '所有库'}</span>
                       </p>
                     </div>
                   </div>
@@ -370,8 +370,8 @@ export const MySQLInstancesPage: React.FC<MySQLInstancesPageProps> = ({ onChange
                   <input value={adminUser} onChange={(e) => setAdminUser(e.target.value)} placeholder="root 或授权管理员" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" required />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">默认数据库（必填，精确授权范围）*</label>
-                  <input value={defaultDB} onChange={(e) => setDefaultDB(e.target.value)} placeholder="app_db" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" required />
+                  <label className="block text-xs font-medium text-slate-700 mb-1">数据库范围（逗号分隔，留空可选所有库）</label>
+                  <input value={defaultDB} onChange={(e) => setDefaultDB(e.target.value)} placeholder="app_db, orders_db" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
                 </div>
               </div>
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">

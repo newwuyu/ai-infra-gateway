@@ -1,6 +1,7 @@
 package provision
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -113,3 +114,31 @@ func TestDMLPrivilegesAndPolicyUserNames(t *testing.T) {
 type mockErr struct{ msg string }
 
 func (e *mockErr) Error() string { return e.msg }
+
+func TestGrantScopeCaseDistinctBlockedTables(t *testing.T) {
+	rules, err := policy.ParseMySQLRules(`{"allowed_databases":["Sales","sales"],"blocked_tables":["Sales.secret","sales.secret","Sales.internal"],"allowed_tables":["orders","secret","internal"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for dbName, want := range map[string][]string{"Sales": {"orders"}, "sales": {"orders", "internal"}} {
+		tables, perTable, err := resolveGrantTables(t.Context(), nil, dbName, rules.ForDatabase(dbName))
+		if err != nil || !perTable || !reflect.DeepEqual(tables, want) {
+			t.Fatalf("%s: tables=%v perTable=%t err=%v", dbName, tables, perTable, err)
+		}
+	}
+}
+
+func TestDatabaseCaseServerMode(t *testing.T) {
+	if err := checkDatabaseCase([]string{"sales", "reports"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []int{0, 1, 2} {
+		err := checkDatabaseCase([]string{"Sales", "sales"}, func() (int, error) { return mode, nil })
+		if (err == nil) != (mode == 0) {
+			t.Errorf("mode %d: %v", mode, err)
+		}
+	}
+	if err := checkDatabaseCase([]string{"Sales", "sales"}, func() (int, error) { return 0, errors.New("mode unavailable") }); err == nil {
+		t.Fatal("unknown server mode must fail closed")
+	}
+}

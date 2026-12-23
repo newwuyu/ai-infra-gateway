@@ -21,10 +21,10 @@ type jsonRPCRequest struct {
 }
 
 type jsonRPCResponse struct {
-	JSONRPC string         `json:"jsonrpc"`
-	ID      any            `json:"id,omitempty"`
-	Result  any            `json:"result,omitempty"`
-	Error   *jsonRPCError  `json:"error,omitempty"`
+	JSONRPC string        `json:"jsonrpc"`
+	ID      any           `json:"id,omitempty"`
+	Result  any           `json:"result,omitempty"`
+	Error   *jsonRPCError `json:"error,omitempty"`
 }
 
 type jsonRPCError struct {
@@ -62,7 +62,7 @@ func toolDefinitions() []map[string]any {
 				"type": "object",
 				"properties": map[string]any{
 					"instance": map[string]any{"type": "string", "description": "MySQL 实例逻辑名"},
-					"table":    map[string]any{"type": "string", "description": "可选，仅查询指定表"},
+					"table":    map[string]any{"type": "string", "description": "可选，支持表名或库名.表名，留空列出首个授权库的表"},
 				},
 				"required": []string{"instance"},
 			},

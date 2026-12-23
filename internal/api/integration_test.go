@@ -782,6 +782,7 @@ func TestMySQLPolicyLifecycleConsistencyAndCleanup(t *testing.T) {
 	w = doJSON(h, http.MethodPost, "/api/v1/admin/policies", jwt, map[string]any{
 		"agent_id":    agentID,
 		"target_type": "mysql",
+		"rules_json":  `{"allowed_databases":["orders"],"allowed_statements":["SELECT"]}`,
 		"target_id":   instID,
 	})
 	_ = srv.gdb.Callback().Create().Remove(cbName)
@@ -797,6 +798,7 @@ func TestMySQLPolicyLifecycleConsistencyAndCleanup(t *testing.T) {
 	w = doJSON(h, http.MethodPost, "/api/v1/admin/policies", jwt, map[string]any{
 		"agent_id":    agentID,
 		"target_type": "mysql",
+		"rules_json":  `{"allowed_databases":["orders"],"allowed_statements":["SELECT"]}`,
 		"target_id":   instID,
 		"enabled":     true,
 	})
@@ -842,6 +844,10 @@ func TestMySQLPolicyLifecycleConsistencyAndCleanup(t *testing.T) {
 	srv.gdb.Model(&db.MySQLInstance{}).Where("id = ?", instID).Update("ready", true)
 	prevSync := syncCalls
 	w = doJSON(h, http.MethodPut, "/api/v1/admin/policies/"+polID, jwt, map[string]any{"enabled": true})
+	if w.Code != 400 || syncCalls != prevSync {
+		t.Fatal("stale database scope must be rejected before sync")
+	}
+	w = doJSON(h, http.MethodPut, "/api/v1/admin/policies/"+polID, jwt, map[string]any{"enabled": true, "rules_json": `{"allowed_databases":["orders_v2"],"allowed_statements":["SELECT"]}`})
 	if w.Code != http.StatusOK {
 		t.Fatalf("re-enable mysql policy: %d %s", w.Code, w.Body.String())
 	}
@@ -872,6 +878,7 @@ func TestMySQLPolicyLifecycleConsistencyAndCleanup(t *testing.T) {
 	w = doJSON(h, http.MethodPost, "/api/v1/admin/policies", jwt, map[string]any{
 		"agent_id":    agentID,
 		"target_type": "mysql",
+		"rules_json":  `{"allowed_databases":["orders_v2"],"allowed_statements":["SELECT"]}`,
 		"target_id":   instID,
 	})
 	var pol2Resp struct{ Item db.Policy }
@@ -932,7 +939,7 @@ func TestHardeningAgentExistenceDisabledMySQLDBFirstAndSSHClear(t *testing.T) {
 	// 2. Creating disabled MySQL policy MUST NOT provision live DB accounts.
 	disabled := false
 	w = doJSON(h, http.MethodPost, "/api/v1/admin/policies", jwt, map[string]any{
-		"agent_id": ag.Item.ID, "target_type": "mysql", "target_id": inst1.Item.ID, "enabled": disabled,
+		"agent_id": ag.Item.ID, "target_type": "mysql", "target_id": inst1.Item.ID, "enabled": disabled, "rules_json": `{"allowed_databases":["app1"],"allowed_statements":["SELECT"]}`,
 	})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create disabled mysql policy: %d %s", w.Code, w.Body.String())
@@ -1088,7 +1095,7 @@ func TestConsolidatedReviewRegressions(t *testing.T) {
 	_ = srv.gdb.Model(&db.Policy{}).Create(map[string]any{
 		"id": "bad-legacy-pol", "agent_id": agResp.Item.ID, "target_type": "mysql", "target_id": "m-x",
 		"enabled": false, "preset": "mysql_ro",
-		"rules_json": `{"allowed_statements":["SELECT"],"mask_columns":[{"pattern":"[bad","strategy":"redact"}]}`,
+		"rules_json": `{"allowed_databases":["demo"],"allowed_statements":["SELECT"],"mask_columns":[{"pattern":"[bad","strategy":"redact"}]}`,
 		"created_at": time.Now(), "updated_at": time.Now(),
 	}).Error
 	w = doJSON(h, http.MethodGet, "/api/v1/admin/policies", jwt, nil)
@@ -1168,7 +1175,7 @@ func TestReview2210FixesIntegration(t *testing.T) {
 	w = doJSON(h, http.MethodPost, "/api/v1/admin/policies", jwt, map[string]any{
 		"agent_id": ag.Item.ID, "target_type": "mysql", "target_id": mi.Item.ID,
 		"enabled": true, "preset": "mysql_rw_approval",
-		"rules_json": `{"allowed_statements":["SELECT"],"approval_statements":["INSERT"]}`,
+		"rules_json": `{"allowed_databases":["demo"],"allowed_statements":["SELECT"],"approval_statements":["INSERT"]}`,
 	})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create policy: %d %s", w.Code, w.Body.String())
@@ -1238,7 +1245,7 @@ func TestReview2210FixesIntegration(t *testing.T) {
 	syncFail.Store(false)
 	w = doJSON(h, http.MethodPut, "/api/v1/admin/policies/"+polID, jwt, map[string]any{
 		"enabled":    true,
-		"rules_json": `{"allowed_statements":[],"approval_statements":["INSERT"]}`,
+		"rules_json": `{"allowed_databases":["demo"],"allowed_statements":[],"approval_statements":["INSERT"]}`,
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("re-enable pure write policy: %d %s", w.Code, w.Body.String())
@@ -1383,7 +1390,7 @@ func TestReview2210FixesIntegration(t *testing.T) {
 	w = doJSON(h, http.MethodPost, "/api/v1/admin/policies", jwt, map[string]any{
 		"agent_id": ag.Item.ID, "target_type": "mysql", "target_id": mi.Item.ID,
 		"enabled": true, "preset": "mysql_ro",
-		"rules_json": `{"allowed_statements":["SELECT"]}`,
+		"rules_json": `{"allowed_databases":["demo"],"allowed_statements":["SELECT"]}`,
 	})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("#47 create active policy: %d %s", w.Code, w.Body.String())
@@ -1414,7 +1421,7 @@ func TestReview2210FixesIntegration(t *testing.T) {
 	}
 	w = doJSON(h, http.MethodPut, "/api/v1/admin/policies/"+p47.Item.ID, jwt, map[string]any{
 		"enabled":    true,
-		"rules_json": `{"allowed_statements":["SELECT","INSERT"]}`,
+		"rules_json": `{"allowed_databases":["demo"],"allowed_statements":["SELECT","INSERT"]}`,
 	})
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "已自动恢复原 MySQL 账号权限") || syncCalls.Load() != 2 {
 		t.Fatalf("#05 expected 400 with automatic restore call, got code=%d calls=%d body=%s", w.Code, syncCalls.Load(), w.Body.String())
@@ -1505,7 +1512,7 @@ func TestReview0914FixesIntegration(t *testing.T) {
 
 	w = doJSON(h, http.MethodPost, "/api/v1/admin/policies", jwt, map[string]any{
 		"agent_id": ag.Item.ID, "target_type": "mysql", "target_id": mi.Item.ID,
-		"enabled": true, "preset": "mysql_ro", "rules_json": `{"allowed_statements":["SELECT"]}`,
+		"enabled": true, "preset": "mysql_ro", "rules_json": `{"allowed_databases":["demo"],"allowed_statements":["SELECT"]}`,
 	})
 	var pol struct{ Item db.Policy }
 	_ = json.Unmarshal(w.Body.Bytes(), &pol)
@@ -1520,7 +1527,7 @@ func TestReview0914FixesIntegration(t *testing.T) {
 		t.Fatalf("#47 change default_db: %d %s", w.Code, w.Body.String())
 	}
 	srv.gdb.Model(&db.MySQLInstance{}).Where("id = ?", mi.Item.ID).Update("ready", true)
-	w = doJSON(h, http.MethodPut, "/api/v1/admin/policies/"+pol.Item.ID, jwt, map[string]any{"enabled": true})
+	w = doJSON(h, http.MethodPut, "/api/v1/admin/policies/"+pol.Item.ID, jwt, map[string]any{"enabled": true, "rules_json": `{"allowed_databases":["second"],"allowed_statements":["SELECT"]}`})
 	if w.Code != http.StatusOK {
 		t.Fatalf("#47 re-enable on second db: %d %s", w.Code, w.Body.String())
 	}
@@ -1548,7 +1555,7 @@ func TestReview0914FixesIntegration(t *testing.T) {
 	syncFail.Store(true)
 	restoreFail.Store(true)
 	w = doJSON(h, http.MethodPut, "/api/v1/admin/policies/"+pol.Item.ID, jwt, map[string]any{
-		"enabled": true, "rules_json": `{"allowed_statements":["SELECT","INSERT"]}`,
+		"enabled": true, "rules_json": `{"allowed_databases":["second"],"allowed_statements":["SELECT","INSERT"]}`,
 	})
 	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `"restore_failed":true`) || !strings.Contains(w.Body.String(), `"policy_disabled":true`) {
 		t.Fatalf("#05 expected 500 restore_failed+policy_disabled, got %d %s", w.Code, w.Body.String())
@@ -1785,7 +1792,7 @@ func TestReview0942FixesIntegration(t *testing.T) {
 
 	w = doJSON(h, http.MethodPost, "/api/v1/admin/policies", jwt, map[string]any{
 		"agent_id": ag.Item.ID, "target_type": "mysql", "target_id": mi.Item.ID,
-		"enabled": true, "preset": "mysql_ro", "rules_json": `{"allowed_statements":["SELECT"]}`,
+		"enabled": true, "preset": "mysql_ro", "rules_json": `{"allowed_databases":["demo"],"allowed_statements":["SELECT"]}`,
 	})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create policy: %d %s", w.Code, w.Body.String())
@@ -1813,7 +1820,7 @@ func TestReview0942FixesIntegration(t *testing.T) {
 		}
 	})
 	w = doJSON(h, http.MethodPut, "/api/v1/admin/policies/"+pol.Item.ID, jwt, map[string]any{
-		"enabled": true, "rules_json": `{"allowed_statements":["SELECT","INSERT"]}`,
+		"enabled": true, "rules_json": `{"allowed_databases":["demo"],"allowed_statements":["SELECT","INSERT"]}`,
 	})
 	_ = srv.gdb.Callback().Update().Remove("fail_approval_upd_05")
 	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `"policy_disabled":true`) {
@@ -1849,7 +1856,7 @@ func TestReview0942FixesIntegration(t *testing.T) {
 		}
 	})
 	w = doJSON(h, http.MethodPut, "/api/v1/admin/policies/"+pol.Item.ID, jwt, map[string]any{
-		"enabled": true, "rules_json": `{"allowed_statements":["SELECT","INSERT"]}`,
+		"enabled": true, "rules_json": `{"allowed_databases":["demo"],"allowed_statements":["SELECT","INSERT"]}`,
 	})
 	_ = srv.gdb.Callback().Update().Remove("fail_policy_upd_05")
 	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `"policy_disabled":false`) {
@@ -1941,5 +1948,52 @@ func TestReview0942FixesIntegration(t *testing.T) {
 	w = doJSON(h, http.MethodPost, "/api/v1/admin/mysql-cleanups/"+clOldGen.ID+"/retry", jwt, nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("#47 old generation cleanup retry expected 200, got %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestMySQLInstanceDatabaseOptions(t *testing.T) {
+	s, h, token := setupTestServer(t)
+	const base = "/api/v1/admin/mysql-instances"
+	payload := map[string]any{"name": "multi", "host": "db.invalid", "port": 3306, "admin_user": "admin", "secret": map[string]string{"admin_password": "mock"}}
+	w := doJSON(h, "POST", base, token, payload)
+	var result struct{ Item db.MySQLInstance }
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Item.DefaultDB != "" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	path := base + "/" + result.Item.ID
+	delete(payload, "secret")
+	for _, scope := range []string{"orders, inventory", "omitted", "*", ""} {
+		payload["default_db"] = scope
+		if scope == "omitted" {
+			delete(payload, "default_db")
+		}
+		w = doJSON(h, "PUT", path, token, payload)
+		if scope == "*" {
+			if w.Code != 400 {
+				t.Fatal(w.Code)
+			}
+			continue
+		}
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		var saved db.MySQLInstance
+		if err := s.gdb.First(&saved, "id=?", result.Item.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if scope == "" {
+			if saved.DefaultDB != "" {
+				t.Fatal(saved.DefaultDB)
+			}
+			continue
+		}
+		if saved.DefaultDB != "orders,inventory" {
+			t.Fatal(saved.DefaultDB)
+		}
+		s.gdb.Model(&saved).Update("ready", true)
+		w = doJSON(h, "GET", path+"/databases", token, nil)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `["orders","inventory"]`) {
+			t.Fatal(w.Code, w.Body.String())
+		}
 	}
 }

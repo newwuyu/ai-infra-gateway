@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -130,6 +131,11 @@ func ExecuteMySQL(ctx context.Context, c *crypto.Cipher, inst *db.MySQLInstance,
 	}
 	defer crypto.ZeroBytes(rawSec)
 
+	rules, err = rules.BindDatabases(inst.DefaultDB)
+	if err != nil {
+		return nil, err
+	}
+	database := rules.AllowedDatabases[0]
 	timeout := time.Duration(rules.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -137,7 +143,7 @@ func ExecuteMySQL(ctx context.Context, c *crypto.Cipher, inst *db.MySQLInstance,
 	qctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	conn, err := sql.Open(mysqlDriverName, buildMySQLDSN(inst.Host, inst.Port, user, pass, inst.DefaultDB, timeout))
+	conn, err := sql.Open(mysqlDriverName, buildMySQLDSN(inst.Host, inst.Port, user, pass, database, timeout))
 	if err != nil {
 		return nil, errors.New(crypto.RedactSecrets(err.Error(), pass, sec.ROPass, sec.RWPass))
 	}
@@ -275,6 +281,18 @@ func GetMySQLSchema(ctx context.Context, c *crypto.Cipher, inst *db.MySQLInstanc
 		return nil, errors.New("该策略未授予只读/元数据查询权限，无法读取表结构")
 	}
 
+	rules, err = rules.BindDatabases(inst.DefaultDB)
+	if err != nil {
+		return nil, err
+	}
+	database := rules.AllowedDatabases[0]
+	if strings.Contains(filterTable, ".") {
+		d, t, e := policy.ParseMySQLTableName(filterTable)
+		if e != nil || !slices.Contains(rules.AllowedDatabases, d) {
+			return nil, errors.New("表名无效或数据库未授权")
+		}
+		database, filterTable = d, t
+	}
 	timeout := time.Duration(rules.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -282,7 +300,7 @@ func GetMySQLSchema(ctx context.Context, c *crypto.Cipher, inst *db.MySQLInstanc
 	qctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	conn, err := sql.Open(mysqlDriverName, buildMySQLDSN(inst.Host, inst.Port, sec.ROUser, sec.ROPass, inst.DefaultDB, timeout))
+	conn, err := sql.Open(mysqlDriverName, buildMySQLDSN(inst.Host, inst.Port, sec.ROUser, sec.ROPass, database, timeout))
 	if err != nil {
 		return nil, errors.New(crypto.RedactSecrets(err.Error(), sec.ROPass))
 	}
@@ -302,7 +320,7 @@ func GetMySQLSchema(ctx context.Context, c *crypto.Cipher, inst *db.MySQLInstanc
 		if filterTable != "" && !strings.EqualFold(name, filterTable) {
 			continue
 		}
-		if isTableHidden(inst.DefaultDB, name, rules.AllowedTables, rules.BlockedTables) {
+		if isTableHidden(database, name, rules.AllowedTables, rules.BlockedTables) {
 			continue
 		}
 		tables = append(tables, name)
@@ -314,7 +332,7 @@ func GetMySQLSchema(ctx context.Context, c *crypto.Cipher, inst *db.MySQLInstanc
 	rows.Close()
 
 	res := &MySQLSchemaResult{
-		Database: inst.DefaultDB,
+		Database: database,
 		Tables:   make(map[string][]TableColumnInfo, len(tables)),
 	}
 	for _, tbl := range tables {
@@ -449,7 +467,7 @@ func matchTableEntry(defaultDB, tbl, entry string) bool {
 	if err != nil {
 		return false
 	}
-	if elDB != "" && defaultDB != "" && !strings.EqualFold(elDB, defaultDB) {
+	if elDB != "" && defaultDB != "" && elDB != defaultDB {
 		return false
 	}
 	return strings.EqualFold(elTbl, tl)
