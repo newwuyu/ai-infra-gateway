@@ -2,7 +2,7 @@
 
 通过一个网关，把指定的 SSH 主机和 MySQL 实例授权给 AI Agent。管理员在 Web 控制台配置目标、权限、审批与审计。Agent 通过 MCP 或 HTTP API 使用自己的 Token，无需持有服务器私钥或数据库管理密码。
 
-[镜像发布记录](https://github.com/newwuyu/ai-infra-gateway/actions/workflows/image.yml) · [容器镜像](https://github.com/users/newwuyu/packages/container/package/ai-infra-gateway) · [Compose 部署文件](./docker-compose.yml)
+[镜像发布记录](https://github.com/newwuyu/ai-infra-gateway/actions/workflows/image.yml) · [容器镜像](https://github.com/newwuyu/ai-infra-gateway/pkgs/container/ai-infra-gateway) · [Compose 部署文件](./docker-compose.yml)
 
 | 功能 | 可以配置什么 |
 | --- | --- |
@@ -15,22 +15,23 @@
 
 准备一台安装了 Docker Engine 和 Docker Compose v2 的 Linux 主机。镜像支持 `linux/amd64` 和 `linux/arm64`，包含管理前端和两个架构的 SSH Runner。部署机只需 [docker-compose.yml](./docker-compose.yml)，无需下载源码或安装 Go、Node.js。
 
-### 1. 登录 GHCR
+[GitHub 仓库](https://github.com/newwuyu/ai-infra-gateway) 和 [GHCR 镜像](https://github.com/newwuyu/ai-infra-gateway/pkgs/container/ai-infra-gateway) 均已公开。拉取镜像无需登录 GitHub 或配置个人访问令牌。管理控制台仍需登录，Agent 仍需使用授权 Token。
 
-私有镜像需要一个有该包读取权限的 GitHub 账号。按 [GitHub 容器仓库说明](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) 创建具有 `read:packages` 权限的个人访问令牌（classic）。执行下面的命令，在密码提示处粘贴令牌。若镜像已公开，可以跳过登录。
+### 1. 获取部署文件
+
+首次部署时，在 Linux 服务器上创建专用目录并下载 [docker-compose.yml](https://raw.githubusercontent.com/newwuyu/ai-infra-gateway/main/docker-compose.yml)。已有部署请保留现有配置，直接按[更新与回滚](#更新固定版本与回滚)操作。
 
 ```bash
-docker login ghcr.io -u YOUR_GITHUB_LOGIN
+mkdir -p "$HOME/ai-infra-gateway"
+cd "$HOME/ai-infra-gateway"
+curl -fsSL https://raw.githubusercontent.com/newwuyu/ai-infra-gateway/main/docker-compose.yml -o docker-compose.yml
 ```
-
-使用同一个系统用户登录和拉取。部署令牌仅用于 Docker 登录，不要写入 Compose 文件、镜像或 Agent 配置。
 
 ### 2. 启动并检查
 
-把部署文件放到专用目录，例如 `/opt/ai-infra-gateway/docker-compose.yml`，在该目录执行以下命令。
+在同一目录执行以下命令。Compose 会拉取公开镜像 `ghcr.io/newwuyu/ai-infra-gateway:latest`。
 
 ```bash
-cd /opt/ai-infra-gateway
 mkdir -p data secrets
 chmod 700 data secrets
 docker compose pull
@@ -116,7 +117,7 @@ curl -fsS -H "Authorization: Bearer ${AGENT_TOKEN}" \
 
 ## 更新、固定版本与回滚
 
-默认镜像为 `ghcr.io/newwuyu/ai-infra-gateway:latest`。更新前备份数据和对应密钥，记录当前镜像摘要。
+仅需拉取镜像时，可直接执行 `docker pull ghcr.io/newwuyu/ai-infra-gateway:latest`。更新已部署的服务时，请在原 Compose 目录执行下面的命令。更新前备份数据和对应密钥，记录当前镜像摘要。
 
 ```bash
 docker image inspect "$(docker compose images -q ai-gateway)" --format '{{json .RepoDigests}}'
