@@ -2,20 +2,43 @@ name: Publish gateway image
 
 on:
   push:
-    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
-concurrency:
-  group: publish-gateway
-  cancel-in-progress: false
 
 jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check commit email privacy
+        run: |
+          git log --format='%ae%n%ce' HEAD | awk '
+            !/^[^@ ]+@users[.]noreply[.]github[.]com$/ && $0 != "noreply@github.com" { bad=1 }
+            END { if (bad) { print "::error::Use a GitHub noreply address for authors and committers."; exit 1 } }'
+      - name: Scan history with Gitleaks
+        run: |
+          docker run --rm --read-only --network none --cap-drop ALL \
+            --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:/src:ro" \
+            zricethezav/gitleaks@sha256:e1b35e12a8c6fa8901f060459cfb6b2fc4c484d3afbe3b029733a3bbfab07055 \
+            git --redact=100 --no-banner --log-opts="--full-history HEAD" /src
+
   publish:
-    if: github.ref == 'refs/heads/main'
+    needs: security
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: publish-gateway
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -32,9 +55,14 @@ jobs:
       - name: Build, test and push the commit image
         run: |
           docker buildx build --platform linux/amd64,linux/arm64 \
+            --provenance=false \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag "$IMAGE:sha-$GITHUB_SHA" --push .
+      - name: Check platforms and reject attached build metadata
+        run: |
+          docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --raw |
+            jq -e '([.manifests[].platform | .os + "/" + .architecture] | sort) == ["linux/amd64","linux/arm64"]'
       - name: Pull and start the published image with Compose
         run: |
           export GATEWAY_IMAGE="$IMAGE:sha-$GITHUB_SHA"
