@@ -737,9 +737,9 @@ func TestMySQLPolicyLifecycleConsistencyAndCleanup(t *testing.T) {
 	srv, h, jwt := setupTestServer(t)
 
 	var (
-		syncCalls   int
-		dropCalls   []string
-		dropErr     error
+		syncCalls int
+		dropCalls []string
+		dropErr   error
 	)
 	srv.mysqlSyncer = func(_ context.Context, _ *db.MySQLInstance, _, policyID string, _ policy.MySQLRules, _ *db.MySQLProvisionedSecret) (*db.MySQLProvisionedSecret, error) {
 		syncCalls++
@@ -1237,11 +1237,16 @@ func TestReview2210FixesIntegration(t *testing.T) {
 	// #43: Pure-write policy fails BEFORE consuming approval ticket if RW credentials are missing.
 	syncFail.Store(false)
 	w = doJSON(h, http.MethodPut, "/api/v1/admin/policies/"+polID, jwt, map[string]any{
-		"enabled": true,
+		"enabled":    true,
 		"rules_json": `{"allowed_statements":[],"approval_statements":["INSERT"]}`,
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("re-enable pure write policy: %d %s", w.Code, w.Body.String())
+	}
+	// Preserve the working credential for the independent DELETE/PUT case below.
+	var beforeWipe db.Policy
+	if err := srv.gdb.First(&beforeWipe, "id = ?", polID).Error; err != nil {
+		t.Fatal(err)
 	}
 	// Wipe provisioned secret to simulate missing RW account while policy stays enabled.
 	srv.gdb.Model(&db.Policy{}).Where("id = ?", polID).Update("provisioned_secret_enc", "")
@@ -1264,6 +1269,13 @@ func TestReview2210FixesIntegration(t *testing.T) {
 		t.Fatalf("#43 expected approval ticket NOT consumed on missing credentials, got %q", rwAfter.Status)
 	}
 
+	// Missing account identity must not trigger a guessed deletion.
+	if w := doJSON(h, http.MethodDelete, "/api/v1/admin/policies/"+polID, jwt, nil); w.Code != http.StatusConflict {
+		t.Fatalf("expected unverified cleanup to stop: %d", w.Code)
+	}
+	if err := srv.gdb.Model(&db.Policy{}).Where("id = ?", polID).Update("provisioned_secret_enc", beforeWipe.ProvisionedSecretEnc).Error; err != nil {
+		t.Fatal(err)
+	}
 	// #06: Delayed PUT /policies/:id after DELETE returns 404.
 	w = doJSON(h, http.MethodDelete, "/api/v1/admin/policies/"+polID, jwt, nil)
 	if w.Code != http.StatusOK {
@@ -1378,7 +1390,8 @@ func TestReview2210FixesIntegration(t *testing.T) {
 	}
 	var p47 struct{ Item db.Policy }
 	_ = json.Unmarshal(w.Body.Bytes(), &p47)
-	if err := srv.recordPendingMySQLCleanup(&mi.Item, "pw", p47.Item.ID, "old fail", "", ""); err != nil {
+	ro47, rw47 := provision.PolicyMySQLUserNames(p47.Item.ID)
+	if err := srv.recordPendingMySQLCleanup(&mi.Item, "pw", p47.Item.ID, "old fail", ro47, rw47); err != nil {
 		t.Fatalf("#47 recordPendingMySQLCleanup: %v", err)
 	}
 	var cl47 db.PendingMySQLCleanup
@@ -1519,7 +1532,8 @@ func TestReview0914FixesIntegration(t *testing.T) {
 	// Even if a stale cleanup row exists manually, retry MUST block with 409 and 0 drop calls.
 	oldDemoInst := mi.Item
 	oldDemoInst.DefaultDB = "demo"
-	if err := srv.recordPendingMySQLCleanup(&oldDemoInst, "pw", pol.Item.ID, "stale", "", ""); err != nil {
+	oldRO, oldRW := provision.PolicyMySQLUserNames(pol.Item.ID)
+	if err := srv.recordPendingMySQLCleanup(&oldDemoInst, "pw", pol.Item.ID, "stale", oldRO, oldRW); err != nil {
 		t.Fatalf("#47 seed stale cleanup: %v", err)
 	}
 	var cl db.PendingMySQLCleanup
@@ -1669,13 +1683,14 @@ func TestReview0942FixesIntegration(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &shA)
 	w = doJSON(h, http.MethodPost, "/api/v1/admin/ssh-hosts", jwt, map[string]any{
 		"name": "r0942-shared-2", "env": "dev", "host": "10.42.1.1", "port": 22,
-		"admin_user": "root", "exec_user": "agw_u2", "runner_path": "/usr/local/bin/gw-runner",
+		"admin_user": "root", "exec_user": "agw_u2", "runner_path": "/usr/local/./bin/gw-runner",
 		"auth_type": "password", "secret": map[string]string{"admin_password": "pw"},
 	})
 	var shB struct{ Item db.SSHHost }
 	_ = json.Unmarshal(w.Body.Bytes(), &shB)
-	var curConc, maxConc atomic.Int32
-	srv.sshProvisioner = func(_ context.Context, _ *db.SSHHost, _ *db.SSHHostSecret, _ func(string) ([]byte, error)) (*provision.SSHProvisionResult, error) {
+	var curConc, maxConc, visits atomic.Int32
+	srv.sshProvisioner = func(_ context.Context, target *db.SSHHost, _ *db.SSHHostSecret, _ func(string) ([]byte, error)) (*provision.SSHProvisionResult, error) {
+		visits.Add(1)
 		c := curConc.Add(1)
 		for {
 			prev := maxConc.Load()
@@ -1687,21 +1702,25 @@ func TestReview0942FixesIntegration(t *testing.T) {
 		curConc.Add(-1)
 		return &provision.SSHProvisionResult{
 			Arch: "amd64", LandlockABI: 3, RunnerVersion: landlock.RunnerVersion,
-			ExecUser: "agw_exec", RunnerPath: "/usr/local/bin/gw-runner", Message: "ok",
+			ExecUser: target.ExecUser, RunnerPath: target.RunnerPath, Message: "ok",
 		}, nil
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_ = doJSON(h, http.MethodPost, "/api/v1/admin/ssh-hosts/"+shA.Item.ID+"/provision", jwt, nil)
+		if w := doJSON(h, http.MethodPost, "/api/v1/admin/ssh-hosts/"+shA.Item.ID+"/provision", jwt, nil); w.Code != http.StatusOK {
+			t.Errorf("first provision: %d", w.Code)
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		_ = doJSON(h, http.MethodPost, "/api/v1/admin/ssh-hosts/"+shB.Item.ID+"/provision", jwt, nil)
+		if w := doJSON(h, http.MethodPost, "/api/v1/admin/ssh-hosts/"+shB.Item.ID+"/provision", jwt, nil); w.Code != http.StatusOK {
+			t.Errorf("second provision: %d", w.Code)
+		}
 	}()
 	wg.Wait()
-	if maxConc.Load() > 1 {
+	if maxConc.Load() != 1 || visits.Load() != 2 {
 		t.Fatalf("#12 expected shared runner_path provisioning serialized (maxConc=1), got %d", maxConc.Load())
 	}
 
@@ -1756,7 +1775,8 @@ func TestReview0942FixesIntegration(t *testing.T) {
 		if restoreFail.Load() {
 			return nil, errors.New("restore boom")
 		}
-		if existing != nil && (existing.ROUser != "" || existing.RWUser != "") {
+		// A fresh plan carries names but has no issued credentials yet.
+		if existing != nil && (existing.ROPass != "" || existing.RWPass != "") {
 			return existing, nil
 		}
 		ro, rw := provision.PolicyMySQLUserNames(polID)
@@ -1772,6 +1792,16 @@ func TestReview0942FixesIntegration(t *testing.T) {
 	}
 	var pol struct{ Item db.Policy }
 	_ = json.Unmarshal(w.Body.Bytes(), &pol)
+
+	ticket, err := srv.approval.CreatePending(approval.CreateParams{
+		AgentID: ag.Item.ID, TargetType: "mysql", TargetID: mi.Item.ID, ActionType: "mysql_query", NormalizedPayload: "sample",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.approval.Approve(ticket.ID, "tester", ""); err != nil {
+		t.Fatal(err)
+	}
 
 	// --- #05: Approval-update failure during broken-grant pause falls back to standalone policy disable + AuditLog ---
 	syncCalls.Store(0)
@@ -1807,6 +1837,9 @@ func TestReview0942FixesIntegration(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("#05 re-enable: %d %s", w.Code, w.Body.String())
 	}
+	if err := srv.gdb.First(ticket, "id = ?", ticket.ID).Error; err != nil || ticket.Status != "expired" {
+		t.Fatalf("stale approval after fallback: %q err=%v", ticket.Status, err)
+	}
 	syncCalls.Store(0)
 	syncFail.Store(true)
 	restoreFail.Store(true)
@@ -1821,6 +1854,11 @@ func TestReview0942FixesIntegration(t *testing.T) {
 	_ = srv.gdb.Callback().Update().Remove("fail_policy_upd_05")
 	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `"policy_disabled":false`) {
 		t.Fatalf("#05 expected truthful policy_disabled=false when DB update fails, got %d %s", w.Code, w.Body.String())
+	}
+
+	restarted := service.NewGateway(srv.gdb, srv.cipher, srv.approval)
+	if targets, err := restarted.ListInstances(&ag.Item); err != nil || len(targets) != 0 {
+		t.Fatalf("failed pause must prevent dispatch after restart: %v %v", targets, err)
 	}
 
 	// --- #06: Disabling policy succeeds remotely then local DB transaction fails -> restore MUST be called ---

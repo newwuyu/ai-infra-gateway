@@ -61,7 +61,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="首次启动请查看控制台日志中的初始密码"
+              placeholder="首次登录请查看 data/initial-admin-password.txt"
               className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
               required
             />

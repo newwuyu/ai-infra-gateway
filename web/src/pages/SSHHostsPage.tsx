@@ -168,14 +168,27 @@ export const SSHHostsPage: React.FC<SSHHostsPageProps> = ({ onChanged }) => {
     }
   }
 
+  const refreshFailedHost = async (id: string, message: string) => {
+    try {
+      await load()
+      onChanged?.()
+    } catch {
+      setItems((items) => items.map((item) => item.id === id ? { ...item, ready: false } : item))
+      message += '。无法刷新主机状态，请重新加载页面核对。'
+    }
+    setFeedback((p) => ({ ...p, [id]: { ok: false, ready: false, connected: false, message } }))
+  }
+
   const handleDelete = async (h: SSHHost) => {
     if (!confirm(`确认删除 SSH 主机「${h.name}」吗？关联的策略将被解绑。`)) return
-    const res = await apiFetch<{ message?: string; cleanup_warning?: string }>(`/ssh-hosts/${h.id}`, { method: 'DELETE' })
-    if (res?.cleanup_warning) {
-      alert(res.cleanup_warning)
+    try {
+      const res = await apiFetch<{ message?: string; cleanup_warning?: string }>(`/ssh-hosts/${h.id}`, { method: 'DELETE' })
+      if (res?.cleanup_warning) alert(res.cleanup_warning)
+      await load()
+      onChanged?.()
+    } catch (err: any) {
+      await refreshFailedHost(h.id, err.message || '删除失败')
     }
-    await load()
-    onChanged?.()
   }
 
   const handleProbe = async (h: SSHHost) => {
@@ -211,7 +224,7 @@ export const SSHHostsPage: React.FC<SSHHostsPageProps> = ({ onChanged }) => {
       await load()
       onChanged?.()
     } catch (err: any) {
-      setFeedback((p) => ({ ...p, [h.id]: { ok: false, ready: false, connected: false, message: err?.message || '操作失败' } }))
+      await refreshFailedHost(h.id, err?.message || '操作失败')
     } finally {
       setBusyId(null)
     }
@@ -225,7 +238,7 @@ export const SSHHostsPage: React.FC<SSHHostsPageProps> = ({ onChanged }) => {
       await load()
       onChanged?.()
     } catch (err: any) {
-      setFeedback((p) => ({ ...p, [h.id]: { ok: false, ready: false, connected: false, message: err?.message || '操作失败' } }))
+      await refreshFailedHost(h.id, err?.message || '操作失败')
     } finally {
       setBusyId(null)
     }
@@ -239,7 +252,7 @@ export const SSHHostsPage: React.FC<SSHHostsPageProps> = ({ onChanged }) => {
       await load()
       onChanged?.()
     } catch (err: any) {
-      setFeedback((p) => ({ ...p, [h.id]: { ok: false, ready: false, connected: false, message: err?.message || '操作失败' } }))
+      await refreshFailedHost(h.id, err?.message || '操作失败')
     } finally {
       setBusyId(null)
     }
@@ -253,18 +266,20 @@ export const SSHHostsPage: React.FC<SSHHostsPageProps> = ({ onChanged }) => {
         upgraded: number
         failed: number
         expected_runner_version: string
-        results?: { id: string; name: string; ok: boolean; message: string }[]
+        skipped: number
+        results?: { id: string; name: string; ok: boolean; skipped?: boolean; message: string }[]
       }>('/ssh-hosts/upgrade-outdated', { method: 'POST' })
-      const details = (res.results || []).map((r) => `${r.name}: ${r.ok ? '成功' : r.message}`).join(' | ')
+      const details = (res.results || []).map((r) => `${r.name}: ${r.skipped ? '已跳过' : r.ok ? '成功' : r.message}`).join(' | ')
       setBatchMsg({
         ok: res.failed === 0,
-        text: `批量升级至 v${res.expected_runner_version} 完成：成功 ${res.upgraded} 台，失败 ${res.failed} 台${details ? `（${details}）` : ''}`,
+        text: `批量升级至 v${res.expected_runner_version} 完成：成功 ${res.upgraded} 台，跳过 ${res.skipped || 0} 台，失败 ${res.failed} 台${details ? `（${details}）` : ''}`,
       })
       if (res.results?.length) {
         setFeedback((prev) => {
           const next = { ...prev }
           for (const r of res.results!) {
-            next[r.id] = { ok: r.ok, ready: r.ok, message: r.message }
+            if (r.skipped) delete next[r.id]
+            else next[r.id] = { ok: r.ok, ready: r.ok, message: r.message }
           }
           return next
         })

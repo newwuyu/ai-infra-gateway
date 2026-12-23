@@ -2,6 +2,7 @@ package provision
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -157,6 +158,15 @@ func TestCheckAuthorizedKeyAndSwapRollbackScripts(t *testing.T) {
 	scriptRoot := buildAuthorizedKeysScript("agw_exec", "")
 	if !strings.Contains(scriptRoot, `EXEC_GID" -eq 0`) || !strings.Contains(scriptRoot, "id -G") || !strings.Contains(scriptRoot, "doas -n true") {
 		t.Fatalf("authorized_keys script missing GID 0 / root-group / doas checks:\n%s", scriptRoot)
+	}
+	if !strings.Contains(scriptRoot, vRoot) || !strings.Contains(scriptRoot, "cannot verify admin UID") || !strings.Contains(scriptRoot, "probe exit $PRIV_RC") {
+		t.Fatal("authorized_keys verification lacks exit 23 diagnostics")
+	}
+	if err := execUserCheckError("agw_exec", "配置用户", context.DeadlineExceeded, ""); !strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+		t.Fatal("empty stderr lost the underlying error")
+	}
+	if err := execUserCheckError("agw_exec", "自检", context.DeadlineExceeded, "partial output"); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "partial output") {
+		t.Fatal("partial stderr masked timeout")
 	}
 	if !strings.Contains(execUserSelfCheckScript, "exit 20") || !strings.Contains(execUserSelfCheckScript, "doas -n true") {
 		t.Fatalf("shared execUserSelfCheckScript incomplete:\n%s", execUserSelfCheckScript)

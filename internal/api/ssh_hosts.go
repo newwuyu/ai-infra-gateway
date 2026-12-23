@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -61,6 +60,12 @@ func (s *Server) listSSHHosts(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询 SSH 主机失败"})
 		return
 	}
+	for i := range items {
+		if items[i].Ready && s.gw.Held("ssh:"+items[i].ID) {
+			items[i].Ready = false
+			items[i].LastCheckMsg = "主机状态待核对，请重新纳管"
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"items":                   items,
 		"expected_runner_version": landlock.RunnerVersion,
@@ -101,7 +106,7 @@ func (s *Server) createSSHHost(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "低权限执行用户名不能与管理账号相同，请使用独立的低权限用户（如 agw_exec）"})
 		return
 	}
-	runnerPath := strings.TrimSpace(body.RunnerPath)
+	runnerPath := normalizeRunnerPath(body.RunnerPath)
 	if runnerPath == "" {
 		runnerPath = "/usr/local/bin/gw-runner"
 	}
@@ -210,7 +215,7 @@ func (s *Server) updateSSHHost(c *gin.Context) {
 	nextHost := strings.TrimSpace(body.Host)
 	nextPort := body.Port
 	nextExecUser := strings.TrimSpace(body.ExecUser)
-	nextRunnerPath := strings.TrimSpace(body.RunnerPath)
+	nextRunnerPath := normalizeRunnerPath(body.RunnerPath)
 	nextTmp := db.SSHHost{ID: id, Host: nextHost, Port: nextPort, ExecUser: nextExecUser, RunnerPath: nextRunnerPath}
 	unlock, host, lockCode, lockMsg := s.lockSSHHostResources(id, sshResourceKeys(&nextTmp)...)
 	if lockCode != 0 {
@@ -236,7 +241,7 @@ func (s *Server) updateSSHHost(c *gin.Context) {
 		nextPort = host.Port
 	}
 	if nextRunnerPath == "" {
-		nextRunnerPath = host.RunnerPath
+		nextRunnerPath = normalizeRunnerPath(host.RunnerPath)
 	}
 	var dupCount int64
 	s.gdb.Model(&db.SSHHost{}).
@@ -288,7 +293,7 @@ func (s *Server) updateSSHHost(c *gin.Context) {
 		updates["auth_type"] = strings.TrimSpace(body.AuthType)
 	}
 	hostChanged := nextHost != host.Host || nextPort != host.Port || body.ResetFingerprint
-	execChanged := execUser != host.ExecUser || nextRunnerPath != host.RunnerPath
+	execChanged := execUser != host.ExecUser || nextRunnerPath != normalizeRunnerPath(host.RunnerPath)
 	// Reset readiness & fingerprint if host/port changed (or reset requested), or reset readiness if exec config changed.
 	if hostChanged {
 		updates["host_key_fp"] = ""
@@ -347,6 +352,7 @@ func (s *Server) updateSSHHost(c *gin.Context) {
 		return
 	}
 	_ = s.gdb.First(&host, "id = ?", id).Error
+	host.Ready = host.Ready && !s.gw.Held("ssh:"+id)
 	c.JSON(http.StatusOK, gin.H{"item": host})
 }
 
@@ -376,19 +382,19 @@ func (s *Server) deleteSSHHost(c *gin.Context) {
 	}
 
 	// Commit local DB deletion FIRST so a failed DB transaction never removes remote authorized_keys.
-	tx := s.gdb.Begin()
-	if err := tx.Where("target_type = 'ssh' AND target_id = ?", id).Delete(&db.Policy{}).Error; err != nil {
-		tx.Rollback()
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "解绑 SSH 主机策略失败"})
+	guard, err := s.gw.Guard("ssh:" + id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "无法暂停主机调度，已取消删除"})
 		return
 	}
-	if err := tx.Delete(&db.SSHHost{}, "id = ?", id).Error; err != nil {
-		tx.Rollback()
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "删除 SSH 主机失败"})
-		return
-	}
-	if err := tx.Commit().Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "提交删除事务失败"})
+	defer guard.Close()
+	if err := guard.Commit(true, func(tx *gorm.DB) error {
+		if err := tx.Where("target_type = 'ssh' AND target_id = ?", id).Delete(&db.Policy{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&db.SSHHost{}, "id = ?", id).Error
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "删除主机或清除调度暂停状态失败，已回滚"})
 		return
 	}
 
@@ -513,6 +519,8 @@ func (s *Server) provisionSingleSSHHostOpts(ctx context.Context, host *db.SSHHos
 	}
 	defer unlock()
 	*host = lockedHost
+	wasHeld := s.gw.Held("ssh:" + host.ID)
+	host.Ready = host.Ready && !wasHeld
 	if onlyIfOutdated {
 		if !host.Ready || strings.TrimSpace(host.HostKeyFP) == "" || !provision.IsOutdatedSemver(host.RunnerVersion, landlock.RunnerVersion) {
 			return nil, http.StatusOK, true, fmt.Sprintf("主机当前状态或版本（v%s）无需升级，已跳过", host.RunnerVersion)
@@ -620,6 +628,11 @@ func (s *Server) provisionSingleSSHHostOpts(ctx context.Context, host *db.SSHHos
 	defer crypto.ZeroBytes(rawSec)
 
 	now := time.Now()
+	guard, guardErr := s.gw.Guard("ssh:" + host.ID)
+	if guardErr != nil {
+		return nil, http.StatusInternalServerError, false, "保存调度暂停状态失败，已取消纳管"
+	}
+	defer guard.Close()
 	res, err := s.sshProvisioner(ctx, host, sec, s.runnerFetcher)
 	if err != nil {
 		errUpdates := map[string]any{
@@ -640,7 +653,13 @@ func (s *Server) provisionSingleSSHHostOpts(ctx context.Context, host *db.SSHHos
 			}
 		}
 		if uErr := s.gdb.Model(host).Updates(errUpdates).Error; uErr != nil {
-			log.Printf("[WARN] failed to persist SSH provision error state (host=%s): %v", host.ID, uErr)
+			if _, demoted := errUpdates["ready"]; demoted {
+				s.gw.Hold("ssh:" + host.ID)
+			}
+			return nil, http.StatusInternalServerError, false, "纳管失败且无法保存主机状态，请重新核查：" + err.Error()
+		}
+		if releaseErr := guard.Finish(false); releaseErr != nil {
+			return nil, http.StatusInternalServerError, false, "纳管失败且无法解除临时调度暂停，请重新纳管：" + err.Error()
 		}
 		return nil, http.StatusOK, false, err.Error()
 	}
@@ -657,7 +676,14 @@ func (s *Server) provisionSingleSSHHostOpts(ctx context.Context, host *db.SSHHos
 		"last_check_msg":    res.Message,
 		"last_check_at":     &now,
 	}).Error; err != nil {
+		// A previously unready host is still blocked by its stored state.
+		if host.Ready {
+			s.gw.Hold("ssh:" + host.ID)
+		}
 		return nil, http.StatusInternalServerError, false, fmt.Sprintf("远端部署已完成，但保存主机状态到数据库失败: %v", err)
+	}
+	if err := guard.Finish(true); err != nil {
+		return nil, http.StatusInternalServerError, false, "主机已验证，但解除调度暂停失败，请重试纳管"
 	}
 	_ = s.gdb.First(host, "id = ?", host.ID).Error
 	return res, http.StatusOK, false, ""
@@ -698,7 +724,7 @@ func (s *Server) checkSSHHostRunner(c *gin.Context) {
 	defer unlock()
 
 	origVersion := host.ConfigVersion
-	origReady := host.Ready
+	origReady := host.Ready && !s.gw.Held("ssh:"+host.ID)
 	sec, rawSec, err := executor.DecryptSSHHostSecret(s.cipher, &host)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "解密凭证失败"})
@@ -707,6 +733,12 @@ func (s *Server) checkSSHHostRunner(c *gin.Context) {
 	defer crypto.ZeroBytes(rawSec)
 
 	now := time.Now()
+	guard, guardErr := s.gw.Guard("ssh:" + id)
+	if guardErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存调度暂停状态失败，已取消复检"})
+		return
+	}
+	defer guard.Close()
 	checkRes, err := s.sshRunnerChecker(c.Request.Context(), &host, sec)
 	if err != nil {
 		errUpdates := map[string]any{
@@ -725,7 +757,11 @@ func (s *Server) checkSSHHostRunner(c *gin.Context) {
 			Where("id = ? AND config_version = ?", host.ID, origVersion).
 			Updates(errUpdates)
 		if tx.Error != nil {
-			log.Printf("[WARN] failed to persist runner check error state (host=%s): %v", host.ID, tx.Error)
+			if _, demoted := errUpdates["ready"]; demoted {
+				s.gw.Hold("ssh:" + host.ID)
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "检查失败且无法保存主机状态，请重新核查：" + err.Error()})
+			return
 		} else if tx.RowsAffected == 0 {
 			c.JSON(http.StatusConflict, gin.H{
 				"ok":                      false,
@@ -733,6 +769,10 @@ func (s *Server) checkSSHHostRunner(c *gin.Context) {
 				"expected_runner_version": landlock.RunnerVersion,
 				"message":                 "检测期间主机配置或 Runner 状态已变更，已丢弃过期检测结果，请重新检测",
 			})
+			return
+		}
+		if releaseErr := guard.Finish(false); releaseErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "复检失败且无法解除临时调度暂停，请重新纳管：" + err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{
@@ -787,6 +827,9 @@ func (s *Server) checkSSHHostRunner(c *gin.Context) {
 		Where("id = ? AND config_version = ?", host.ID, origVersion).
 		Updates(updates)
 	if tx.Error != nil {
+		if !ready {
+			s.gw.Hold("ssh:" + host.ID)
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("检测已完成，但保存状态到数据库失败: %v", tx.Error)})
 		return
 	}
@@ -797,6 +840,10 @@ func (s *Server) checkSSHHostRunner(c *gin.Context) {
 			"expected_runner_version": landlock.RunnerVersion,
 			"message":                 "检测期间主机配置已变更，已丢弃过期检测结果，请重新检测",
 		})
+		return
+	}
+	if err := guard.Finish(false); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "复检完成，但解除调度暂停失败，请重新纳管"})
 		return
 	}
 	_ = s.gdb.First(&host, "id = ?", id).Error

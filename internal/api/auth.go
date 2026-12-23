@@ -188,11 +188,14 @@ func (s *Server) adminDashboard(c *gin.Context) {
 	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 
 	s.gdb.Model(&db.SSHHost{}).Count(&sshCount)
-	s.gdb.Model(&db.SSHHost{}).Where("ready = ?", true).Count(&sshReady)
 	var readySSH []db.SSHHost
-	s.gdb.Select("runner_version").Where("ready = ? AND host_key_fp != ''", true).Find(&readySSH)
+	s.gdb.Select("id", "runner_version", "host_key_fp").Where("ready = ?", true).Find(&readySSH)
 	for _, h := range readySSH {
-		if provision.IsOutdatedSemver(h.RunnerVersion, landlock.RunnerVersion) {
+		if s.gw.Held("ssh:" + h.ID) {
+			continue
+		}
+		sshReady++
+		if h.HostKeyFP != "" && provision.IsOutdatedSemver(h.RunnerVersion, landlock.RunnerVersion) {
 			sshOutdated++
 		}
 	}

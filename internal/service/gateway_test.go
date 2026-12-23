@@ -20,6 +20,37 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestReleaseBeginFailureRemainsHeld(t *testing.T) {
+	cfg := config.Default()
+	cfg.DBDSN = ":memory:"
+	gdb, err := db.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	gw := NewGateway(gdb, nil, nil)
+	const key = "ssh:busy"
+	guard, err := gw.Guard(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	gw.gdb = gdb.WithContext(ctx)
+	if err := guard.Finish(false); err == nil {
+		t.Fatal("expected failed transaction start")
+	}
+	gw.gdb = gdb
+	guard.Close()
+	if !gw.Held(key) {
+		t.Fatal("deferred cleanup retried failed release")
+	}
+}
+
 func TestSSHExecRecordsNonZeroExitOutcome(t *testing.T) {
 	cfg := &config.Config{
 		DBDriver: "sqlite",
@@ -67,6 +98,21 @@ func TestSSHExecRecordsNonZeroExitOutcome(t *testing.T) {
 		}
 	}
 
+	guard, err := gw.Guard("ssh:" + host.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.MaxConsecutiveDenies = 1
+	blocked, err := gw.SSHExec(context.Background(), &agent, SSHExecInput{Instance: host.Name, Command: "ls"})
+	if err != nil || blocked.RuleHit != "dispatch.held" || blocked.Status != "denied" {
+		t.Fatalf("held SSH dispatch: %+v, %v", blocked, err)
+	}
+	if err := guard.Finish(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := gdb.First(&agent, "id=?", agent.ID).Error; err != nil || !agent.Enabled || agent.ConsecutiveDenies != 0 {
+		t.Fatal("maintenance counted as denied")
+	}
 	origExec := executeSSHFunc
 	defer func() { executeSSHFunc = origExec }()
 

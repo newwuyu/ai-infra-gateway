@@ -225,23 +225,60 @@ func PolicyMySQLUserNames(policyID string) (roUser, rwUser string) {
 	return "agw_ro_" + sid, "agw_rw_" + sid
 }
 
-var rePolicyGenSuffix = regexp.MustCompile(`^agw_(?:ro|rw)_[a-z0-9]+_([0-9a-f]{4})$`)
+var rePolicyGenSuffix = regexp.MustCompile(`^agw_(?:ro|rw)_[a-z0-9]+_([0-9a-f]{4}|[0-9a-f]{12})$`)
 
 // resolvePolicyMySQLUserNames preserves the existing generation suffix (or legacy name)
-// when updating an active policy, and mints a fresh 4-hex generation suffix for new or
-// re-enabled policies so stale cleanup tasks can never collide across DNS/IP aliases (#47).
+// on update. New generations use a longer suffix and still fit the MySQL username limit.
 func resolvePolicyMySQLUserNames(policyID string, existing *db.MySQLProvisionedSecret) (roUser, rwUser string) {
-	sid := policyShortID(policyID)
-	if existing != nil && (strings.TrimSpace(existing.ROUser) != "" || strings.TrimSpace(existing.RWUser) != "") {
-		for _, u := range []string{existing.ROUser, existing.RWUser} {
-			if m := rePolicyGenSuffix.FindStringSubmatch(strings.ToLower(strings.TrimSpace(u))); len(m) == 2 {
-				return "agw_ro_" + sid + "_" + m[1], "agw_rw_" + sid + "_" + m[1]
-			}
-		}
-		return PolicyMySQLUserNames(policyID)
+	ro, rw := PolicyMySQLUserNames(policyID)
+	if existing == nil {
+		suffix := "_" + randomHex(6)
+		return ro + suffix, rw + suffix
 	}
-	gen := randomHex(2)
-	return "agw_ro_" + sid + "_" + gen, "agw_rw_" + sid + "_" + gen
+	// Only an exact legacy name proves a legacy generation.
+	if existing.ROUser == "" && existing.RWUser == "" {
+		return "", ""
+	}
+	name := existing.ROUser
+	if name == "" {
+		name = existing.RWUser
+	}
+	if m := rePolicyGenSuffix.FindStringSubmatch(name); len(m) == 2 {
+		ro += "_" + m[1]
+		rw += "_" + m[1]
+	}
+	if (existing.ROUser != "" && existing.ROUser != ro) || (existing.RWUser != "" && existing.RWUser != rw) {
+		return "", ""
+	}
+	return ro, rw
+}
+
+// ValidPolicyUsers verifies the policy, role and generation of every named account.
+func ValidPolicyUsers(id, ro, rw string) bool {
+	if strings.TrimSpace(id) == "" {
+		return false
+	}
+	user, _ := resolvePolicyMySQLUserNames(id, &db.MySQLProvisionedSecret{ROUser: ro, RWUser: rw})
+	return user != ""
+}
+
+// PlanMySQLUsers fixes the generation before any remote change. The caller can
+// compensate a partial grant even if SyncMySQLPolicyUsers returns an error.
+func PlanMySQLUsers(policyID string, rules policy.MySQLRules, existing *db.MySQLProvisionedSecret) *db.MySQLProvisionedSecret {
+	ro, rw := resolvePolicyMySQLUserNames(policyID, existing)
+	plan := &db.MySQLProvisionedSecret{}
+	if len(roPrivileges(rules)) > 0 || (existing != nil && existing.ROUser != "") {
+		plan.ROUser = ro
+	}
+	if len(dmlPrivileges(rules)) > 0 || (existing != nil && existing.RWUser != "") {
+		plan.RWUser = rw
+	}
+	return plan
+}
+
+// HasMySQLPrivileges reports whether the rules require any native account.
+func HasMySQLPrivileges(rules policy.MySQLRules) bool {
+	return len(roPrivileges(rules)) != 0 || len(dmlPrivileges(rules)) != 0
 }
 
 func roPrivileges(rules policy.MySQLRules) []string {
@@ -318,6 +355,13 @@ func grantOnScope(ctx context.Context, conn *sql.DB, defaultDB, user string, pri
 // SyncMySQLPolicyUsers creates/updates isolated native MySQL accounts (`agw_ro_*` and optionally `agw_rw_*`)
 // matching the exact tables and CRUD verbs permitted by rules.
 func SyncMySQLPolicyUsers(ctx context.Context, inst *db.MySQLInstance, adminPass, policyID string, rules policy.MySQLRules, existing *db.MySQLProvisionedSecret) (*db.MySQLProvisionedSecret, error) {
+	if !HasMySQLPrivileges(rules) {
+		return nil, errors.New("无法为没有允许或审批操作的策略同步账号")
+	}
+	roUser, rwUser := resolvePolicyMySQLUserNames(policyID, existing)
+	if roUser == "" || rwUser == "" {
+		return nil, errors.New("无法核实专属账号所属策略或代次，已中止同步")
+	}
 	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
@@ -332,18 +376,12 @@ func SyncMySQLPolicyUsers(ctx context.Context, inst *db.MySQLInstance, adminPass
 		return nil, err
 	}
 
-	roUser, rwUser := resolvePolicyMySQLUserNames(policyID, existing)
 	out := &db.MySQLProvisionedSecret{}
 
 	roPrivs := roPrivileges(rules)
 	if len(roPrivs) == 0 {
 		if _, err := conn.ExecContext(sctx, fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", roUser)); err != nil {
 			return nil, fmt.Errorf("回收旧只读账号 %s 失败: %s", roUser, crypto.RedactSecrets(err.Error(), adminPass))
-		}
-		if existing != nil && existing.ROUser != "" && existing.ROUser != roUser {
-			if _, err := conn.ExecContext(sctx, fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", existing.ROUser)); err != nil {
-				return nil, fmt.Errorf("回收旧只读账号 %s 失败: %s", existing.ROUser, crypto.RedactSecrets(err.Error(), adminPass))
-			}
 		}
 	} else {
 		roPass := ""
@@ -372,11 +410,6 @@ func SyncMySQLPolicyUsers(ctx context.Context, inst *db.MySQLInstance, adminPass
 	if len(dmlPrivs) == 0 {
 		if _, err := conn.ExecContext(sctx, fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", rwUser)); err != nil {
 			return nil, fmt.Errorf("回收旧读写账号 %s 失败: %s", rwUser, crypto.RedactSecrets(err.Error(), adminPass))
-		}
-		if existing != nil && existing.RWUser != "" && existing.RWUser != rwUser {
-			if _, err := conn.ExecContext(sctx, fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", existing.RWUser)); err != nil {
-				return nil, fmt.Errorf("回收旧读写账号 %s 失败: %s", existing.RWUser, crypto.RedactSecrets(err.Error(), adminPass))
-			}
 		}
 	} else {
 		rwPass := ""
@@ -476,11 +509,4 @@ func DropMySQLUsers(ctx context.Context, inst *db.MySQLInstance, adminPass strin
 		RWUser:   rwUser,
 		Err:      errors.Join(errs...),
 	}
-}
-
-// DropMySQLPolicyUsers removes both auto-provisioned accounts for a policy and reports any error.
-// On partial failure, it returns a *MySQLDropError indicating which exact account(s) failed.
-func DropMySQLPolicyUsers(ctx context.Context, inst *db.MySQLInstance, adminPass, policyID string) error {
-	roUser, rwUser := PolicyMySQLUserNames(policyID)
-	return DropMySQLUsers(ctx, inst, adminPass, []string{roUser, rwUser})
 }

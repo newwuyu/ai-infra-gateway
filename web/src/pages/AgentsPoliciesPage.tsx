@@ -268,6 +268,9 @@ export const AgentsPoliciesPage: React.FC = () => {
   useEffect(() => {
     setPolicyMsg('')
     setPolicyErr('')
+  }, [selectedAgentId, selectedKey])
+
+  useEffect(() => {
     setDryResult(null)
     setDryErr('')
     setPendingDrafts({})
@@ -315,7 +318,7 @@ export const AgentsPoliciesPage: React.FC = () => {
         setDryInput('ls /data/logs')
       }
     }
-  }, [selectedAgentId, selectedKey, activePolicy?.id, activePolicy?.updated_at, activePolicy?.rules_json, targets.length])
+  }, [selectedAgentId, selectedKey, activePolicy?.id, activePolicy?.enabled, activePolicy?.updated_at, activePolicy?.rules_json, targets.length])
 
   const handleCreateAgent = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -424,7 +427,16 @@ export const AgentsPoliciesPage: React.FC = () => {
         setPolicyMsg(draftEnabled ? '策略已保存（执行期由 Linux Landlock 内核强隔离）' : 'SSH 策略已保存为禁用状态')
       }
     } catch (err: any) {
-      setPolicyErr(err.message || '保存失败')
+      const message = err.message || '保存失败'
+      if (err.status >= 500 || !err.status) {
+        try {
+          await loadAll()
+        } catch {
+          setPolicyErr(message + '。授权状态刷新失败，请重新加载页面核对。')
+          return
+        }
+      }
+      setPolicyErr(message)
     } finally {
       setSavingPolicy(false)
     }
@@ -536,7 +548,7 @@ export const AgentsPoliciesPage: React.FC = () => {
             <div className="divide-y divide-slate-100">
               {agents.map((a) => {
                 const active = a.id === selectedAgentId
-                const boundCount = policies.filter((p) => p.agent_id === a.id && p.enabled).length
+                const boundCount = policies.filter((p) => p.agent_id === a.id && p.enabled && !p.dispatch_held).length
                 return (
                   <div
                     key={a.id}
@@ -604,7 +616,7 @@ export const AgentsPoliciesPage: React.FC = () => {
                       {t.type === 'mysql' ? <Database className="h-3.5 w-3.5 text-indigo-500" /> : <Terminal className="h-3.5 w-3.5 text-emerald-500" />}
                       <span className="font-mono font-medium">{t.name}</span>
                       <span className="text-[10px] opacity-70">{t.detail}</span>
-                      <span className={`h-2 w-2 rounded-full ${pol?.enabled ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+                      <span className={`h-2 w-2 rounded-full ${pol?.enabled && !pol.dispatch_held ? 'bg-emerald-500' : 'bg-slate-300'}`} />
                     </button>
                   )
                 })}
@@ -653,6 +665,11 @@ export const AgentsPoliciesPage: React.FC = () => {
                 </div>
               </div>
 
+              {activePolicy?.dispatch_held && (
+                <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+                  调度已暂停。启用选框显示保存的授权设置。请等待变更完成，若仍暂停，请核对后重新同步。
+                </div>
+              )}
               {ruleParseErr && (
                 <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2.5 text-xs text-rose-800 flex flex-wrap items-center justify-between gap-2">
                   <span>当前已存策略规则 JSON 损坏，已禁用普通保存与试跑（防止误提交其他目标草稿）：{ruleParseErr}</span>

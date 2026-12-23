@@ -159,6 +159,7 @@ export interface SSHRules {
 }
 
 export interface Policy {
+  dispatch_held?: boolean
   id: string
   agent_id: string
   target_type: 'ssh' | 'mysql'
@@ -286,7 +287,8 @@ export async function apiDeleteWithForceConfirm(path: string): Promise<{ ok: boo
       }
       const sep = path.includes('?') ? '&' : '?'
       try {
-        const res = await apiFetch<{ message?: string }>(`${path}${sep}force=true`, { method: 'DELETE' })
+        const res = await apiFetch<{ message?: string; cleanup_persist_failed?: boolean }>(`${path}${sep}force=true`, { method: 'DELETE' })
+        if (res.cleanup_persist_failed) alert(res.message || '远端账号清理失败且未完整入队，请人工核对')
         return { ok: true, message: res?.message }
       } catch (forceErr: any) {
         alert(forceErr?.message || '强制删除失败')

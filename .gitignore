@@ -1,0 +1,27 @@
+# Runtime state and local credentials
+/data/
+/secrets/
+/tmp_smoke/
+.env
+.env.*
+*.key
+*.pem
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+initial-admin-password.txt
+
+# Generated binaries, web bundles and local tool state
+/ai-gateway
+/gw-runner
+/runners/
+*.exe
+*.test
+/web/node_modules/
+/web/dist/
+*.tsbuildinfo
+coverage.out
+.DS_Store
+.idea/
+.vscode/

@@ -126,6 +126,8 @@ type Agent struct {
 // Policy binds an Agent to an SSHHost or MySQLInstance.
 // For MySQL policies, dedicated least-privilege accounts are auto-provisioned and stored encrypted.
 type Policy struct {
+	// Runtime suspension is distinct from the administrator's configured state.
+	DispatchHeld         bool      `gorm:"-" json:"dispatch_held,omitempty"`
 	ID                   string    `gorm:"primaryKey;size:36" json:"id"`
 	AgentID              string    `gorm:"uniqueIndex:idx_agent_target;size:36;not null" json:"agent_id"`
 	TargetType           string    `gorm:"uniqueIndex:idx_agent_target;size:16;not null" json:"target_type"` // ssh | mysql
@@ -137,6 +139,12 @@ type Policy struct {
 	ProvisionedMeta      string    `gorm:"type:text" json:"provisioned_meta"`
 	CreatedAt            time.Time `json:"created_at"`
 	UpdatedAt            time.Time `json:"updated_at"`
+}
+
+// AccessHold blocks dispatch if the host or policy status update failed.
+type AccessHold struct {
+	Resource  string `gorm:"primaryKey;size:64"`
+	CreatedAt time.Time
 }
 
 // ApprovalRequest represents a pending/resolved HITL approval ticket.

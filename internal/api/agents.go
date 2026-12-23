@@ -1,7 +1,6 @@
 package api
 
 import (
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 func (s *Server) listAgents(c *gin.Context) {
@@ -122,86 +122,26 @@ func (s *Server) deleteAgent(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询 Agent 关联策略失败"})
 		return
 	}
-	forcedSkip := false
-	persistedAll := true
-	var orphanUsers []string
-	var dropped []droppedMySQLPolicy
+	// Agent locks precede target locks in lockKeys. Keep the target locks through
+	// rollback so an instance deletion cannot commit between drop and restore.
 	if len(pols) > 0 {
-		force := c.Query("force") == "true"
-		orphans, errMsgs, okPersist, d := s.cleanupMySQLPolicies(c.Request.Context(), pols, force)
-		orphanUsers = orphans
-		persistedAll = okPersist
-		dropped = d
-		if len(errMsgs) > 0 {
-			if !force {
-				c.JSON(http.StatusConflict, gin.H{
-					"error":          "清理 Agent 关联的 MySQL 专属账号失败，已阻止删除：" + strings.Join(errMsgs, "；"),
-					"force_required": true,
-					"orphan_users":   orphans,
-				})
-				return
-			}
-			forcedSkip = true
+		keys := make([]string, 0, len(pols))
+		for _, p := range pols {
+			keys = append(keys, "mysql:"+p.TargetID)
+		}
+		release := s.lockKeys(keys...)
+		defer release()
+		if err := s.gdb.Where("agent_id = ? AND target_type = 'mysql'", id).Find(&pols).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "重新核对 Agent 关联策略失败"})
+			return
 		}
 	}
-	tx := s.gdb.Begin()
-	if err := tx.Where("agent_id = ?", id).Delete(&db.Policy{}).Error; err != nil {
-		tx.Rollback()
-		msg := "删除 Agent 关联策略失败"
-		resp := gin.H{}
-		if note, rFail, allDisabled := s.compensateDroppedMySQLPolicies(dropped, "delete_agent_local_failed"); note != "" {
-			msg += "（" + note + "）"
-			if rFail {
-				resp["restore_failed"] = true
-				resp["policy_disabled"] = allDisabled
-			}
+	s.deleteWithPolicies(c, pols, "删除 Agent", "delete_agent_local_failed", func(tx *gorm.DB) error {
+		if err := tx.Where("agent_id = ?", id).Delete(&db.Policy{}).Error; err != nil {
+			return err
 		}
-		resp["error"] = msg
-		c.JSON(http.StatusInternalServerError, resp)
-		return
-	}
-	if err := tx.Delete(&db.Agent{}, "id = ?", id).Error; err != nil {
-		tx.Rollback()
-		msg := "删除 Agent 失败"
-		resp := gin.H{}
-		if note, rFail, allDisabled := s.compensateDroppedMySQLPolicies(dropped, "delete_agent_local_failed"); note != "" {
-			msg += "（" + note + "）"
-			if rFail {
-				resp["restore_failed"] = true
-				resp["policy_disabled"] = allDisabled
-			}
-		}
-		resp["error"] = msg
-		c.JSON(http.StatusInternalServerError, resp)
-		return
-	}
-	if err := tx.Commit().Error; err != nil {
-		msg := "提交删除事务失败"
-		resp := gin.H{}
-		if note, rFail, allDisabled := s.compensateDroppedMySQLPolicies(dropped, "delete_agent_local_failed"); note != "" {
-			msg += "（" + note + "）"
-			if rFail {
-				resp["restore_failed"] = true
-				resp["policy_disabled"] = allDisabled
-			}
-		}
-		resp["error"] = msg
-		c.JSON(http.StatusInternalServerError, resp)
-		return
-	}
-	msg := "已删除"
-	resp := gin.H{}
-	if forcedSkip {
-		if persistedAll {
-			msg = "已强制删除本地 Agent 记录（远端 MySQL 账号清理失败，已加入待清理队列）"
-		} else {
-			msg = fmt.Sprintf("已强制删除本地 Agent 记录，但远端清理失败且写入待清理队列失败，请立即手工删除账号: %s", strings.Join(orphanUsers, ", "))
-			resp["cleanup_persist_failed"] = true
-			resp["orphan_users"] = orphanUsers
-		}
-	}
-	resp["message"] = msg
-	c.JSON(http.StatusOK, resp)
+		return tx.Delete(&db.Agent{}, "id = ?", id).Error
+	})
 }
 
 func (s *Server) rotateAgentToken(c *gin.Context) {

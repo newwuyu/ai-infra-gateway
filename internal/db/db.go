@@ -74,6 +74,7 @@ func Open(cfg *config.Config) (*gorm.DB, error) {
 		&MySQLInstance{},
 		&Agent{},
 		&Policy{},
+		&AccessHold{},
 		&ApprovalRequest{},
 		&AuditLog{},
 		&SystemSetting{},

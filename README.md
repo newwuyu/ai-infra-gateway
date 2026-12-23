@@ -1,81 +1,180 @@
-# AI Infra Gateway (SSH Landlock & MySQL Native GRANT 安全网关)
+# AI Infra Gateway
 
-面向个人与小团队的**单二进制、零 CGO、自带可视化管理后台**的 AI Agent 安全代理网关。
+通过一个网关，把指定的 SSH 主机和 MySQL 实例授权给 AI Agent。管理员在 Web 控制台配置目标、权限、审批与审计。Agent 通过 MCP 或 HTTP API 使用自己的 Token，无需持有服务器私钥或数据库管理密码。
 
-## 核心架构与安全模型
+[镜像发布记录](https://github.com/newwuyu/ai-infra-gateway/actions/workflows/image.yml) · [容器镜像](https://github.com/users/newwuyu/packages/container/package/ai-infra-gateway) · [Compose 部署文件](./docker-compose.yml)
 
-网关将权限边界**下沉到目标机内核 / 数据库引擎原生强制执行**，同时通过强制准入检测（`Ready` 门禁）确保不满足安全条件的主机或数据库无法被绑定使用：
+| 功能 | 可以配置什么 |
+| --- | --- |
+| SSH | 多个目录的读、写、删除权限，命令模板或受限命令，需要审批的操作，超时和输出上限 |
+| MySQL | 默认库、表范围、允许及需审批的语句、写操作条件、查询行数与字节上限、列脱敏 |
+| Agent | 绑定目标与策略，轮换 Token，设置调用频率和连续拒绝阈值 |
+| 审批与审计 | 单次审批、操作结果、拒绝原因、审计记录，支持飞书、钉钉、Telegram、Bark 和通用 Webhook |
 
-- **SSH 主机（强制 Linux Landlock LSM + 自动部署 `gw-runner`）**
-  - 内置 `linux/amd64` 与 `linux/arm64` 双架构纯 Go 静态 `gw-runner`（无需手动上传）。
-  - 纳管流程：认证前探测 HostKey 指纹 → 确认绑定 → 自动检测 Linux 架构与 **Landlock ABI** → 自动安装 `gw-runner` → 自动创建低权限执行账号（如 `agw_exec`）并签发专属 Ed25519 密钥。
-  - **执行期无降级路径**：AI Agent 仅通过独立低权限执行账号（不可与管理账号同名，且校验非 UID/GID 0、非 root 组、非交互 `sudo -n`/`doas -n` 不可用）调用 `gw-runner`，内部 `runtime.LockOSThread()` → 应用 Landlock → `syscall.Exec("/bin/sh", ...)` 原地替换进程镜像，避免非沙盒降级执行。自定义 SUID、宿主 ACL 及更细粒度的权限策略仍需主机管理员加固，上线前建议在目标 Linux 6.2+ 主机完成实机验收。
-  - 策略层严格遵循 Landlock 父子权限叠加语义（禁止子目录收窄父目录权限），并统一对模板命令与自由命令执行 AST 校验。
+## 使用 Docker Compose 部署
 
-- **MySQL 实例（原生 `GRANT` 最小权限隔离）**
-  - 纳管流程：校验连通性、`default_db` 及管理账号 `CREATE USER` / `GRANT` / `DROP USER` 权限；不满足条件不可授权。
-  - 绑定或修改策略时，网关自动在目标 MySQL 创建/同步专属最小权限账号（`agw_ro_*` 仅授 `SELECT` 且连接级强制 `READ ONLY`，`agw_rw_*` 仅授策略允许的精确表与精确 DML 权限）；解绑或删除实例时自动 `DROP USER`。
-  - 叠加 AST 校验（禁多语句、禁危险函数与 `INTO OUTFILE`、禁系统库、强制 `WHERE` 校验、自动 `LIMIT`、敏感列脱敏）。
+准备一台安装了 Docker Engine 和 Docker Compose v2 的 Linux 主机。镜像支持 `linux/amd64` 和 `linux/arm64`，包含管理前端和两个架构的 SSH Runner。部署机只需 [docker-compose.yml](./docker-compose.yml)，无需下载源码或安装 Go、Node.js。
 
-- **凭证与后台安全**
-  - 所有管理密码、SSH 私钥、自动签发的执行密钥与 `agw_*` 账号密码均使用 `AES-256-GCM` + `AAD` 加密存储，主密钥（`GATEWAY_MASTER_KEY` 或独立的 `./secrets/master.key`）与数据库物理分离；前端严格只写不可读。**旧版升级提示**：若已有 `./data/master.key`，请先迁移至 `./secrets/master.key` 或显式设置 `GATEWAY_MASTER_KEY_FILE=/app/data/master.key`（若检测到已有密文或旧密钥文件，网关将拒绝生成新密钥以防数据不可解密）。
-  - 首次未配置 `ADMIN_PASSWORD` 时，随机初始密码写入 `./data/initial-admin-password.txt`（`0600`），写入失败会回滚初始管理员创建事务并拒绝启动（可修复权限或设置 `ADMIN_PASSWORD` 后重试），绝不打印明文到标准输出/错误日志。
-  - 网关在 SSH 纳管与执行账号复检中统一执行 `id -u` / `id -g` / `id -G` / `sudo -n true` / `doas -n true` 探测：确认违规（退出码 `20`）会立即停止调度；环境无法核实（缺少 `su`/`runuser` 等）或连接超时则单独报错区分，不混同为违规。自定义 SUID 文件、Linux capabilities 或宿主 ACL 等系统级加固仍需主机管理员维护。
-  - **直接运行/裸镜像提示**：默认 `GATEWAY_MASTER_KEY_FILE` 为 `./data/master.key`；生产建议通过环境变量 `GATEWAY_MASTER_KEY` 或将 `GATEWAY_MASTER_KEY_FILE` 指向独立目录/密钥挂载卷（如 Compose 中的 `/app/secrets/master.key`）。
-  - 生产环境建议前置 Nginx / Caddy 配置 HTTPS 反向代理，并通过 `TRUSTED_PROXIES` 显式配置可信代理地址。
-  - 后台支持登录防爆破限流（5 分钟 5 次触发 HTTP `429`）、改密后旧 JWT 立即失效（`token_version`）。
-  - 审批流绑定规范化请求 `SHA-256` 指纹且单次有效，支持飞书 / 钉钉 / Telegram / Bark / 通用 Webhook。
+### 1. 登录 GHCR
 
-## 快速启动
-
-### 方式一：本地运行（单二进制）
+私有镜像需要一个有该包读取权限的 GitHub 账号。按 [GitHub 容器仓库说明](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) 创建具有 `read:packages` 权限的个人访问令牌（classic）。执行下面的命令，在密码提示处粘贴令牌。若镜像已公开，可以跳过登录。
 
 ```bash
-# 1. 交叉编译内置 Landlock runner
-mkdir -p runners
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o runners/gw-runner-linux-amd64 ./cmd/gw-runner
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o runners/gw-runner-linux-arm64 ./cmd/gw-runner
-
-# 2. 构建前端
-cd web && npm install && npm run build && cd ..
-
-# 3. 编译单二进制（自动嵌入前端与双架构 runner）
-go build -o ai-gateway ./cmd/gateway
-
-# 4. 启动（默认 SQLite：./data/gateway.db）
-./ai-gateway
+docker login ghcr.io -u YOUR_GITHUB_LOGIN
 ```
 
-### 方式二：Docker Compose
+使用同一个系统用户登录和拉取。部署令牌仅用于 Docker 登录，不要写入 Compose 文件、镜像或 Agent 配置。
+
+### 2. 启动并检查
+
+把部署文件放到专用目录，例如 `/opt/ai-infra-gateway/docker-compose.yml`，在该目录执行以下命令。
 
 ```bash
-docker compose up -d --build
-cat ./data/initial-admin-password.txt   # 若未设置 ADMIN_PASSWORD，查看首次随机密码后请改密并删除该文件
+cd /opt/ai-infra-gateway
+mkdir -p data secrets
+chmod 700 data secrets
+docker compose pull
+docker compose up -d --no-build --wait
+docker compose ps
+curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-### 环境变量
+健康接口应返回 `{"status":"ok"}`。首次随机密码写入 `./data/initial-admin-password.txt`，请在可信终端查看。登录后立即修改密码并删除该文件。
 
-| 变量 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `PORT` | `8080` | 监听端口 |
-| `DB_DRIVER` | `sqlite` | `sqlite` 或 `mysql` |
-| `DB_DSN` | `./data/gateway.db` | SQLite 文件路径或 MySQL DSN |
-| `GATEWAY_MASTER_KEY` | 自动生成 `./data/master.key` | 32 字节 Base64 或 64 位 Hex 主密钥 |
-| `JWT_TTL_HOURS` | `8` | 管理员会话有效期（小时） |
-| `TRUSTED_PROXIES` | `127.0.0.1,::1` | 显式可信反向代理列表 |
-| `APPROVAL_TTL_MINUTES` | `5` | 审批单有效期（分钟） |
+```bash
+sudo cat ./data/initial-admin-password.txt
+```
 
-## 接入 AI Agent（MCP 配置示例）
+默认管理员是 `admin`。Compose 只监听宿主机回环地址。如果网关部署在远程主机，可在本地电脑建立 SSH 隧道。
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 user@gateway-host
+```
+
+在本地浏览器打开 [管理控制台](http://127.0.0.1:8080/)。跨网络提供服务时，在反向代理配置 HTTPS 和访问控制，按实际代理地址设置 `TRUSTED_PROXIES`。
+
+### 3. 配置第一个 Agent
+
+1. 在控制台添加 SSH 主机或 MySQL 实例，完成下面对应的纳管检查。
+2. 创建 Agent，妥善保存只展示一次的 Token。轮换后要同步更新调用方。
+3. 为 Agent 选择一个已就绪的目标。先配置只读授权，明确允许的目录或表，模拟检测后保存。
+4. 调用 `list_instances` 确认只返回预期目标，再在测试环境验证允许、拒绝和审批三种结果。
+
+## 目标环境要求
+
+### SSH
+
+网关会通过管理账号自动部署 `gw-runner`，创建或复用独立的低权限执行账号，并管理对应的 SSH 公钥。**纳管会修改目标主机。** 管理账号需要部署权限，首次信任指纹前请通过独立渠道核对。
+
+- 目标为 Linux amd64 或 arm64，须启用 Landlock 且 ABI 至少为 3。建议使用 Linux 6.2 或更新内核，最终以纳管探测为准。CentOS 7 默认 3.10 内核不满足要求。
+- 执行账号与管理账号必须不同。网关检查 UID、GID、组成员和非交互 sudo/doas 探测结果。管理员仍需核对宿主机授权、ACL 和 capabilities。
+- 子目录不能收窄已从父目录获得的 Landlock 权限。按所需范围选择目录，避免先给过宽的父目录授权。
+- 命令先通过策略检查，再由目标机 Runner 应用 Landlock。生产使用前应在目标系统验证实际的读、写、删除和回滚行为。
+
+### MySQL
+
+网关自身默认使用 SQLite。被授权的目标 MySQL 需要另外添加。纳管账号需有目标库所需的建号、改密、授权、撤权和删号能力。
+
+- 策略同步会在目标 MySQL 上管理 `agw_ro_*`、`agw_rw_*` 专属账号。修改、禁用和解绑会影响真实授权。
+- 只读查询使用专用连接并检查只读会话。更新和删除可能需要同表的 SELECT 权限。查询返回上限不限制写操作的影响行数。
+- 启用策略至少需要一项允许或需审批的操作。撤销全部权限请禁用策略。表白名单留空可能覆盖整个默认库，请在保存前确认范围。
+
+## 接入 Agent
+
+支持带请求头的 MCP Streamable HTTP 客户端。将配置中的占位值换成客户端安全保存的 Agent Token。远程客户端应使用自己的隧道或 HTTPS 地址。
 
 ```json
 {
   "mcpServers": {
     "ai-infra-gateway": {
-      "url": "http://localhost:8080/mcp",
+      "url": "http://127.0.0.1:8080/mcp",
       "headers": {
-        "Authorization": "Bearer agw_你的专属Token"
+        "Authorization": "Bearer <AGENT_TOKEN>"
       }
     }
   }
 }
+```
+
+| MCP 工具 | HTTP 接口 |
+| --- | --- |
+| `list_instances` | `GET /api/v1/agent/instances` |
+| `ssh_list_templates` | `POST /api/v1/agent/ssh/templates` |
+| `ssh_exec` | `POST /api/v1/agent/ssh/exec` |
+| `mysql_schema` | `POST /api/v1/agent/mysql/schema` |
+| `mysql_query` | `POST /api/v1/agent/mysql/query` |
+| `check_approval` | `GET /api/v1/agent/approvals/{id}` |
+
+HTTP 客户端可以先查询授权目标。示例假设已通过安全方式设置环境变量 `AGENT_TOKEN`。
+
+```bash
+curl -fsS -H "Authorization: Bearer ${AGENT_TOKEN}" \
+  http://127.0.0.1:8080/api/v1/agent/instances
+```
+
+收到 `pending_approval` 时保存 `approval_id`。批准后携带该 ID 重试原请求，审批只能消费一次。审批已消费不代表执行成功，请检查返回状态、退出码和审计结果。
+
+## 更新、固定版本与回滚
+
+默认镜像为 `ghcr.io/newwuyu/ai-infra-gateway:latest`。更新前备份数据和对应密钥，记录当前镜像摘要。
+
+```bash
+docker image inspect "$(docker compose images -q ai-gateway)" --format '{{json .RepoDigests}}'
+docker compose pull
+docker compose up -d --no-build --wait
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+需要固定版本时，在部署目录的 `.env` 中设置 `GATEWAY_IMAGE`。可使用发布记录中的 `sha-<完整提交号>` 标签，或用镜像摘要精确指定版本。
+
+```dotenv
+GATEWAY_IMAGE=ghcr.io/newwuyu/ai-infra-gateway@sha256:<已验证的镜像摘要>
+GATEWAY_PORT=8080
+```
+
+回滚时将其改为上次记录的镜像摘要，重新执行拉取和启动命令。网关启动会自动迁移表结构。若旧程序与新库不兼容，请先停机，再恢复同一时间点的数据和密钥。切换镜像不会自动撤销已经执行的远端操作。
+
+## 数据、密钥和恢复
+
+| 宿主机文件 | 用途 |
+| --- | --- |
+| `./data/gateway.db` | SQLite 管理数据、授权、审批及审计记录 |
+| `./secrets/master.key` | 加密管理凭据及专属账号密码的主密钥，必须与数据分开安全备份 |
+| `./data/initial-admin-password.txt` | 仅首次随机生成密码时创建，已有同名文件不会被覆盖 |
+
+- 备份 SQLite 前停止网关，备份整个 `data` 目录和对应主密钥，完成后再启动。旧版若使用 `./data/master.key`，升级前先将原密钥迁移到新挂载位置或显式配置原路径，不能用新密钥替代。
+- 主机复检或授权变更期间，网关用 `access_holds` 暂停相关调度。策略 `enabled` 表示配置，`dispatch_held` 表示暂停。暂停请求不累计 Agent 拒绝次数。若操作中断后持续暂停，请核对目标，重新纳管 SSH 主机或重新同步 MySQL 策略。
+- MySQL 回收失败时，在实例页面核对待清理账号。若提示入队失败，请人工核对远端账号。账号身份无法核实会阻止自动删除。
+- 默认使用单个网关实例。资源互斥在单个进程内生效，不要让多个实例并发管理同一组目标。
+
+### 可选配置
+
+部署端的 `GATEWAY_IMAGE` 和 `GATEWAY_PORT` 由 Compose 读取。以下变量需要在服务的 `environment` 中显式传入。
+
+| 变量 | 默认或用途 |
+| --- | --- |
+| `DB_DRIVER` / `DB_DSN` | Compose 使用 `sqlite` 和 `/app/data/gateway.db`，也可使用外部 MySQL |
+| `GATEWAY_MASTER_KEY_FILE` | 容器默认 `/app/secrets/master.key`，直接运行二进制默认 `./data/master.key` |
+| `GATEWAY_MASTER_KEY` | 显式提供的主密钥优先，支持 32 字节密钥的 Base64 或 64 位十六进制 |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 首次初始化管理员，后续修改环境变量不会重置已存在的账号 |
+| `JWT_TTL_HOURS` | 管理会话时长，默认 8 小时 |
+| `APPROVAL_TTL_MINUTES` | 审批有效期，默认 5 分钟 |
+| `TRUSTED_PROXIES` | 逗号分隔的可信反向代理地址或网段，默认仅回环地址 |
+
+## 构建与发布
+
+推送到 `main` 后，[GitHub Actions](./.github/workflows/image.yml) 使用仓库的 `GITHUB_TOKEN` 构建并发布双架构镜像，无需在仓库中保存个人令牌。工作流从 GHCR 拉取本次提交的镜像，以 Compose 启动并检查健康接口、管理页面和初始化文件。验证通过后才更新 `latest`。部署服务器按需拉取，不会自动更新。
+
+本地构建镜像可以执行 `docker build -t ai-infra-gateway:dev .`。直接从源码运行时，先准备 Go 1.26、Node.js 22 和 npm，并生成二进制内嵌的前端和 Runner。
+
+```bash
+(cd web && npm ci && npm run build)
+mkdir -p runners
+for arch in amd64 arm64; do
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" \
+    -o "runners/gw-runner-linux-$arch" ./cmd/gw-runner
+done
+go test ./...
+go build -o ai-gateway ./cmd/gateway
+GATEWAY_MASTER_KEY_FILE=./secrets/master.key ./ai-gateway
 ```

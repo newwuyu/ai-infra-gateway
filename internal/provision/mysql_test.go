@@ -67,7 +67,7 @@ func TestDMLPrivilegesAndPolicyUserNames(t *testing.T) {
 		t.Fatalf("unexpected usernames: ro=%q rw=%q", roUser, rwUser)
 	}
 
-	// #47: resolvePolicyMySQLUserNames generates fresh 4-hex generation suffix for new/re-enabled policies,
+	// #47: resolvePolicyMySQLUserNames generates a fresh suffix for new/re-enabled policies,
 	// preserves existing generation suffix when updating active policy, and preserves legacy names without suffix.
 	gRO, gRW := resolvePolicyMySQLUserNames("12345678-90AB-cdef-1111-222222222222", nil)
 	if !rePolicyGenSuffix.MatchString(gRO) || !rePolicyGenSuffix.MatchString(gRW) {
@@ -85,6 +85,24 @@ func TestDMLPrivilegesAndPolicyUserNames(t *testing.T) {
 		t.Fatalf("#47 expected legacy name preserved, got ro=%q rw=%q", legRO, legRW)
 	}
 
+	// A failed RO -> RO+RW change must track both users in the old generation.
+	plan := PlanMySQLUsers("12345678-90AB-cdef-1111-222222222222", policy.MySQLRules{
+		AllowedStatements: []string{"SELECT", "UPDATE"},
+	}, &db.MySQLProvisionedSecret{ROUser: roUser + "_abcd"})
+	if plan.ROUser != roUser+"_abcd" || plan.RWUser != rwUser+"_abcd" {
+		t.Fatalf("wrong recovery subjects: %s, %s", plan.ROUser, plan.RWUser)
+	}
+	fresh := PlanMySQLUsers("12345678-90AB-cdef-1111-222222222222", roRules, nil)
+	freshRO, _ := resolvePolicyMySQLUserNames("12345678-90AB-cdef-1111-222222222222", fresh)
+	if fresh.ROUser == "" || fresh.ROUser != freshRO || fresh.RWUser != "" {
+		t.Fatal("RO-only plan must match the provisioned username")
+	}
+
+	for _, pair := range [][2]string{{"", ""}, {"unknown", ""}, {rwUser, roUser}, {roUser + "_1111", rwUser + "_2222"}, {roUser, rwUser + "_2222"}, {roUser + "x_abcd", ""}} {
+		if ValidPolicyUsers("12345678-90AB-cdef-1111-222222222222", pair[0], pair[1]) {
+			t.Errorf("accepted mismatched users %q", pair)
+		}
+	}
 	// #06: MySQLDropError preserves partial failure details.
 	mde := &MySQLDropError{FailedRO: false, FailedRW: true, ROUser: roUser, RWUser: rwUser, Err: &mockErr{"rw drop failed"}}
 	if mde.FailedRO || !mde.FailedRW || mde.Error() != "rw drop failed" {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -111,13 +112,22 @@ func (s *Server) lockSSHHost(hostID string) func() {
 	return s.lockKey("ssh:" + hostID)
 }
 
+// Runner paths use POSIX semantics even when the gateway runs on Windows.
+func normalizeRunnerPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if path.IsAbs(p) {
+		return path.Clean(p)
+	}
+	return p
+}
+
 func sshResourceKeys(host *db.SSHHost) []string {
 	keys := []string{"ssh:" + host.ID}
 	if h := strings.ToLower(strings.TrimSpace(host.Host)); h != "" && host.Port > 0 {
 		if eu := strings.TrimSpace(host.ExecUser); eu != "" {
 			keys = append(keys, fmt.Sprintf("ssh_ep:%s:%d:%s", h, host.Port, eu))
 		}
-		if rp := strings.TrimSpace(host.RunnerPath); rp != "" {
+		if rp := normalizeRunnerPath(host.RunnerPath); rp != "" {
 			keys = append(keys, fmt.Sprintf("ssh_runner:%s:%d:%s", h, host.Port, rp))
 		}
 	}

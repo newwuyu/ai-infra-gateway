@@ -138,9 +138,12 @@ const (
 
 	// execUserSelfCheckScript verifies the connected execution account has non-zero UID/GID,
 	// does not belong to root group (GID 0), and cannot invoke non-interactive sudo/doas.
-	execUserSelfCheckScript = `if [ "$(id -u)" -eq 0 ]; then echo "exec user must not have UID 0" >&2; exit 20; fi
-if [ "$(id -g)" -eq 0 ]; then echo "exec user must not have primary GID 0" >&2; exit 20; fi
-for g in $(id -G); do if [ "$g" -eq 0 ]; then echo "exec user must not belong to root group (GID 0)" >&2; exit 20; fi; done
+	execUserSelfCheckScript = `EXEC_UID=$(id -u) || { echo "cannot verify exec user UID" >&2; exit 23; }
+if [ "$EXEC_UID" -eq 0 ]; then echo "exec user must not have UID 0" >&2; exit 20; fi
+EXEC_GID=$(id -g) || { echo "cannot verify exec user GID" >&2; exit 23; }
+if [ "$EXEC_GID" -eq 0 ]; then echo "exec user must not have primary GID 0" >&2; exit 20; fi
+EXEC_GROUPS=$(id -G) || { echo "cannot verify exec user GROUPS" >&2; exit 23; }
+for g in $EXEC_GROUPS; do if [ "$g" -eq 0 ]; then echo "exec user must not belong to root group (GID 0)" >&2; exit 20; fi; done
 if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then echo "exec user must not have passwordless sudo" >&2; exit 20; fi
 if command -v doas >/dev/null 2>&1 && doas -n true >/dev/null 2>&1; then echo "exec user must not have passwordless doas" >&2; exit 20; fi`
 )
@@ -155,6 +158,23 @@ func isExecUserUnverifiableExit(err error) bool {
 	return errors.As(err, &exitErr) && exitErr.ExitStatus() == exitExecUserUnverifiable
 }
 
+func execUserCheckError(user, stage string, err error, detail string) error {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		detail = err.Error()
+	}
+	if isExecUserSecurityExit(err) {
+		return fmt.Errorf("%w: 低权限执行用户 %q 安全校验失败: %s", ErrExecUserSecurityFailed, user, detail)
+	}
+	if isExecUserUnverifiableExit(err) {
+		return fmt.Errorf("无法核实低权限执行用户 %q 的身份或 sudo/doas 权限（退出码 23）: %s", user, detail)
+	}
+	if detail == err.Error() {
+		return fmt.Errorf("%s %q 失败: %w", stage, user, err)
+	}
+	return fmt.Errorf("%s %q 失败: %w (%s)", stage, user, err, detail)
+}
+
 // buildAuthorizedKeysScript returns a POSIX sh script executed via `sh -s -- <marker> <key_file>`.
 // It preserves all pre-existing entries in authorized_keys, replacing only lines matching the
 // gateway-managed marker comment ($1) with the contents of the uploaded temp key file ($2).
@@ -166,34 +186,7 @@ KEY_FILE="$2"
 if ! id %s >/dev/null 2>&1; then
   %suseradd -m -s /bin/sh %s
 fi
-EXEC_UID=$(id -u %s)
-if [ "$EXEC_UID" -eq 0 ]; then
-  echo "exec user must not have UID 0" >&2
-  exit 20
-fi
-EXEC_GID=$(id -g %s)
-if [ "$EXEC_GID" -eq 0 ]; then
-  echo "exec user must not have primary GID 0" >&2
-  exit 20
-fi
-for g in $(id -G %s); do
-  if [ "$g" -eq 0 ]; then
-    echo "exec user must not belong to root group (GID 0)" >&2
-    exit 20
-  fi
-done
-if [ "$(id -u)" -eq 0 ]; then
-  PRIV_RC=0
-  if command -v su >/dev/null 2>&1; then
-    su -s /bin/sh %s -c 'if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then exit 21; fi; if command -v doas >/dev/null 2>&1 && doas -n true >/dev/null 2>&1; then exit 22; fi' || PRIV_RC=$?
-  elif command -v runuser >/dev/null 2>&1; then
-    runuser -u %s -- sh -c 'if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then exit 21; fi; if command -v doas >/dev/null 2>&1 && doas -n true >/dev/null 2>&1; then exit 22; fi' || PRIV_RC=$?
-  fi
-  if [ "$PRIV_RC" -eq 21 ] || [ "$PRIV_RC" -eq 22 ]; then
-    echo "exec user must not have passwordless sudo/doas" >&2
-    exit 20
-  fi
-fi
+%s
 HOME_DIR=$(getent passwd %s | cut -d: -f6)
 EXEC_GROUP=$(id -gn %s)
 SSH_DIR="$HOME_DIR/.ssh"
@@ -215,16 +208,17 @@ cat "$KEY_FILE" >> "$TMP_AK"
 %sinstall -m 0600 -o %s -g "$EXEC_GROUP" "$TMP_AK" "$NEW_AK"
 %smv -f "$NEW_AK" "$AK"
 %schown %s:"$EXEC_GROUP" "$SSH_DIR"
-`, u, sudo, u, u, u, u, u, u, u, u, sudo, sudo, sudo, sudo, sudo, sudo, u, sudo, sudo, u)
+`, u, sudo, u, buildVerifyExecUserScript(execUser, sudo), u, u, sudo, sudo, sudo, sudo, sudo, sudo, u, sudo, sudo, u)
 }
 
 // buildCheckAuthorizedKeyScript deterministically checks whether execUser exists and its
 // authorized_keys already contains the exact key line ($1):
-//   exit 0  -> exact key line already present (skip rewriting authorized_keys)
-//   exit 10 -> execUser does not exist (must create user and install key)
-//   exit 11 -> authorized_keys missing or does not contain the exact key line
-//   exit 12 -> passwordless sudo check failed (abort without rewriting)
-//   other   -> unexpected error (abort without rewriting)
+//
+//	exit 0  -> exact key line already present (skip rewriting authorized_keys)
+//	exit 10 -> execUser does not exist (must create user and install key)
+//	exit 11 -> authorized_keys missing or does not contain the exact key line
+//	exit 12 -> passwordless sudo check failed (abort without rewriting)
+//	other   -> unexpected error (abort without rewriting)
 func buildCheckAuthorizedKeyScript(execUser, sudo string) string {
 	u := shellQuote(execUser)
 	sudoCheck := ""
@@ -264,7 +258,8 @@ exit "$RC"
 func buildVerifyExecUserScript(execUser, sudo string) string {
 	u := shellQuote(execUser)
 	privCheck := `'if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then exit 21; fi; if command -v doas >/dev/null 2>&1 && doas -n true >/dev/null 2>&1; then exit 22; fi'`
-	sudoProbe := fmt.Sprintf(`if [ "$(id -u)" -eq 0 ]; then
+	sudoProbe := fmt.Sprintf(`ADMIN_UID=$(id -u) || { echo "cannot verify admin UID" >&2; exit 23; }
+if [ "$ADMIN_UID" -eq 0 ]; then
   PRIV_RC=0
   if command -v su >/dev/null 2>&1; then
     su -s /bin/sh %s -c %s || PRIV_RC=$?
@@ -296,17 +291,18 @@ if [ "$PRIV_RC" -ne 0 ]; then
 fi`, sudo, u, privCheck)
 	}
 	return fmt.Sprintf(`set -e
-EXEC_UID=$(id -u %s)
+EXEC_UID=$(id -u %s) || { echo "cannot verify exec user UID" >&2; exit 23; }
 if [ "$EXEC_UID" -eq 0 ]; then
   echo "exec user must not have UID 0" >&2
   exit 20
 fi
-EXEC_GID=$(id -g %s)
+EXEC_GID=$(id -g %s) || { echo "cannot verify exec user GID" >&2; exit 23; }
 if [ "$EXEC_GID" -eq 0 ]; then
   echo "exec user must not have primary GID 0" >&2
   exit 20
 fi
-for g in $(id -G %s); do
+EXEC_GROUPS=$(id -G %s) || { echo "cannot verify exec user GROUPS" >&2; exit 23; }
+for g in $EXEC_GROUPS; do
   if [ "$g" -eq 0 ]; then
     echo "exec user must not belong to root group (GID 0)" >&2
     exit 20
@@ -738,23 +734,14 @@ func ProvisionSSHHost(ctx context.Context, host *db.SSHHost, sec *db.SSHHostSecr
 		if _, stderr, err := runSimpleSSH(pctx, client, setupCmd, []byte(buildAuthorizedKeysScript(execUser, sudo))); err != nil {
 			cleanupStage()
 			_, _, _ = runSimpleSSH(pctx, client, fmt.Sprintf("rm -f %s", shellQuote(tmpAKPath)), nil)
-			if isExecUserSecurityExit(err) {
-				return nil, fmt.Errorf("%w: 低权限执行用户 %q 安全校验失败（要求非 UID/GID 0、非 root 组且无免密 sudo/doas）: %s", ErrExecUserSecurityFailed, execUser, strings.TrimSpace(stderr))
-			}
-			return nil, fmt.Errorf("创建/配置低权限执行用户 %q 失败: %s", execUser, strings.TrimSpace(stderr))
+			return nil, execUserCheckError(execUser, "创建/配置低权限执行用户", err, stderr)
 		}
 	}
 
 	// 4b. ALWAYS verify execUser is non-UID-0 and lacks passwordless sudo, even when authorized_keys already matched.
 	if _, stderr, err := runSimpleSSH(pctx, client, "sh -s", []byte(buildVerifyExecUserScript(execUser, sudo))); err != nil {
 		cleanupStage()
-		if isExecUserSecurityExit(err) {
-			return nil, fmt.Errorf("%w: 低权限执行用户 %q 安全校验失败（要求非 UID/GID 0、非 root 组且无免密 sudo/doas）: %s", ErrExecUserSecurityFailed, execUser, strings.TrimSpace(stderr))
-		}
-		if isExecUserUnverifiableExit(err) {
-			return nil, fmt.Errorf("无法核实低权限执行用户 %q 的 sudo/doas 权限: %s", execUser, strings.TrimSpace(stderr))
-		}
-		return nil, fmt.Errorf("执行用户 %q 安全复检通信或执行异常: %v %s", execUser, err, strings.TrimSpace(stderr))
+		return nil, execUserCheckError(execUser, "安全复检执行用户", err, stderr)
 	}
 
 	// 5. Back up existing runner (if any) and atomically swap the verified staged binary into place.
@@ -797,10 +784,7 @@ func verifyExecUserRunner(ctx context.Context, addr, execUser string, execSigner
 	}
 	defer execClient.Close()
 	if scOut, scErr, scFail := runSimpleSSH(ctx, execClient, execUserSelfCheckScript, nil); scFail != nil {
-		if isExecUserSecurityExit(scFail) {
-			return fmt.Errorf("%w: 低权限执行用户 %q 自检失败（要求非 UID/GID 0、非 root 组且无免密 sudo/doas）: %s %s", ErrExecUserSecurityFailed, execUser, strings.TrimSpace(scOut), strings.TrimSpace(scErr))
-		}
-		return fmt.Errorf("低权限执行用户 %q 身份自检异常: %v %s %s", execUser, scFail, strings.TrimSpace(scOut), strings.TrimSpace(scErr))
+		return execUserCheckError(execUser, "自检执行用户", scFail, scErr+" "+scOut)
 	}
 	out, stderr, err := runSimpleSSH(ctx, execClient, fmt.Sprintf("%s --check", shellQuote(runnerPath)), nil)
 	if err != nil {
@@ -850,10 +834,7 @@ func CheckSSHHostRunner(ctx context.Context, host *db.SSHHost, sec *db.SSHHostSe
 	}
 	defer client.Close()
 	if scOut, scErr, scFail := runSimpleSSH(cctx, client, execUserSelfCheckScript, nil); scFail != nil {
-		if isExecUserSecurityExit(scFail) {
-			return nil, fmt.Errorf("%w: 低权限执行用户 %q 自检失败（要求非 UID/GID 0、非 root 组且无免密 sudo/doas）: %s %s", ErrExecUserSecurityFailed, host.ExecUser, strings.TrimSpace(scOut), strings.TrimSpace(scErr))
-		}
-		return nil, fmt.Errorf("低权限执行用户 %q 身份复检异常: %v %s %s", host.ExecUser, scFail, strings.TrimSpace(scOut), strings.TrimSpace(scErr))
+		return nil, execUserCheckError(host.ExecUser, "复检执行用户", scFail, scErr+" "+scOut)
 	}
 
 	out, stderr, runErr := runSimpleSSH(cctx, client, fmt.Sprintf("%s --check", shellQuote(runnerPath)), nil)

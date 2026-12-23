@@ -25,6 +25,7 @@ type Gateway struct {
 	cipher   *crypto.Cipher
 	approval *approval.Service
 
+	holds   sync.Map
 	mu      sync.Mutex
 	buckets map[string][]time.Time
 }
@@ -153,7 +154,7 @@ func (g *Gateway) ListInstances(agent *db.Agent) ([]AuthorizedTargetView, error)
 		switch p.TargetType {
 		case "ssh":
 			var h db.SSHHost
-			if err := g.gdb.First(&h, "id = ?", p.TargetID).Error; err != nil || !h.Ready {
+			if err := g.gdb.First(&h, "id = ?", p.TargetID).Error; err != nil || !h.Ready || g.Held("ssh:"+h.ID) {
 				continue
 			}
 			v := AuthorizedTargetView{
@@ -166,7 +167,7 @@ func (g *Gateway) ListInstances(agent *db.Agent) ([]AuthorizedTargetView, error)
 			out = append(out, v)
 		case "mysql":
 			var m db.MySQLInstance
-			if err := g.gdb.First(&m, "id = ?", p.TargetID).Error; err != nil || !m.Ready {
+			if err := g.gdb.First(&m, "id = ?", p.TargetID).Error; err != nil || !m.Ready || g.Held("policy:"+p.ID) {
 				continue
 			}
 			out = append(out, AuthorizedTargetView{
@@ -184,17 +185,35 @@ func (g *Gateway) ListInstances(agent *db.Agent) ([]AuthorizedTargetView, error)
 	return out, nil
 }
 
+var errDispatchHeld = errors.New("目标调度暂停，正在变更或等待管理员核查")
+
+// A maintenance hold blocks dispatch but is not an Agent policy violation.
+func (g *Gateway) targetDenied(agent *db.Agent, entry db.AuditLog, err error) *ActionResponse {
+	entry.Decision, entry.ExecStatus, entry.ResultSummary = "deny", "denied", err.Error()
+	entry.RuleHit = "auth.no_policy"
+	if errors.Is(err, errDispatchHeld) {
+		entry.RuleHit = "dispatch.held"
+	} else if entry.ActionType != "ssh_list_templates" {
+		g.recordDenyAndCheckBreaker(agent)
+	}
+	g.writeAudit(entry)
+	return &ActionResponse{Status: "denied", TraceID: entry.TraceID, Decision: entry.Decision, RuleHit: entry.RuleHit, Message: entry.ResultSummary}
+}
+
 func (g *Gateway) loadMySQLTarget(agentID, name string) (*db.MySQLInstance, *db.Policy, error) {
 	var inst db.MySQLInstance
 	if err := g.gdb.First(&inst, "name = ?", strings.TrimSpace(name)).Error; err != nil {
 		return nil, nil, fmt.Errorf("未找到 MySQL 实例 %q", name)
 	}
-	if !inst.Ready {
-		return nil, nil, fmt.Errorf("MySQL 实例 %q 尚未通过纳管检测", name)
-	}
 	var pol db.Policy
 	if err := g.gdb.First(&pol, "agent_id = ? AND target_type = 'mysql' AND target_id = ? AND enabled = ?", agentID, inst.ID, true).Error; err != nil {
 		return nil, nil, fmt.Errorf("该 Agent 未获授权访问 MySQL 实例 %q", name)
+	}
+	if g.Held("policy:" + pol.ID) {
+		return nil, nil, errDispatchHeld
+	}
+	if !inst.Ready {
+		return nil, nil, fmt.Errorf("MySQL 实例 %q 尚未通过纳管检测", name)
 	}
 	return &inst, &pol, nil
 }
@@ -204,12 +223,15 @@ func (g *Gateway) loadSSHTarget(agentID, name string) (*db.SSHHost, *db.Policy, 
 	if err := g.gdb.First(&host, "name = ?", strings.TrimSpace(name)).Error; err != nil {
 		return nil, nil, fmt.Errorf("未找到 SSH 主机 %q", name)
 	}
-	if !host.Ready {
-		return nil, nil, fmt.Errorf("SSH 主机 %q 尚未通过 Landlock 纳管初始化", name)
-	}
 	var pol db.Policy
 	if err := g.gdb.First(&pol, "agent_id = ? AND target_type = 'ssh' AND target_id = ? AND enabled = ?", agentID, host.ID, true).Error; err != nil {
 		return nil, nil, fmt.Errorf("该 Agent 未获授权访问 SSH 主机 %q", name)
+	}
+	if g.Held("ssh:" + host.ID) {
+		return nil, nil, errDispatchHeld
+	}
+	if !host.Ready {
+		return nil, nil, fmt.Errorf("SSH 主机 %q 尚未通过 Landlock 纳管初始化", name)
 	}
 	return &host, &pol, nil
 }
@@ -242,13 +264,10 @@ func (g *Gateway) MySQLSchema(ctx context.Context, agent *db.Agent, instanceName
 	start := time.Now()
 	inst, pol, err := g.loadMySQLTarget(agent.ID, instanceName)
 	if err != nil {
-		g.writeAudit(db.AuditLog{
+		return g.targetDenied(agent, db.AuditLog{
 			TraceID: traceID, AgentID: agent.ID, AgentName: agent.Name,
 			TargetType: "mysql", TargetName: instanceName, ActionType: "mysql_schema", RawInput: table,
-			Decision: "deny", RuleHit: "auth.no_policy", ExecStatus: "denied", ResultSummary: err.Error(),
-		})
-		g.recordDenyAndCheckBreaker(agent)
-		return &ActionResponse{Status: "denied", TraceID: traceID, Decision: "deny", RuleHit: "auth.no_policy", Message: err.Error()}, nil
+		}, err), nil
 	}
 	rules, err := policy.ParseMySQLRules(pol.RulesJSON)
 	if err != nil {
@@ -295,13 +314,10 @@ func (g *Gateway) MySQLQuery(ctx context.Context, agent *db.Agent, in MySQLQuery
 	start := time.Now()
 	inst, pol, err := g.loadMySQLTarget(agent.ID, in.Instance)
 	if err != nil {
-		g.writeAudit(db.AuditLog{
+		return g.targetDenied(agent, db.AuditLog{
 			TraceID: traceID, AgentID: agent.ID, AgentName: agent.Name,
 			TargetType: "mysql", TargetName: in.Instance, ActionType: "mysql_query", RawInput: in.SQL,
-			Decision: "deny", RuleHit: "auth.no_policy", ExecStatus: "denied", ResultSummary: err.Error(),
-		})
-		g.recordDenyAndCheckBreaker(agent)
-		return &ActionResponse{Status: "denied", TraceID: traceID, Decision: "deny", RuleHit: "auth.no_policy", Message: err.Error()}, nil
+		}, err), nil
 	}
 
 	rules, err := policy.ParseMySQLRules(pol.RulesJSON)
@@ -429,13 +445,11 @@ func (g *Gateway) SSHListTemplates(agent *db.Agent, hostName string) (*ActionRes
 	start := time.Now()
 	host, pol, err := g.loadSSHTarget(agent.ID, hostName)
 	if err != nil {
-		g.writeAudit(db.AuditLog{
+		return g.targetDenied(agent, db.AuditLog{
 			TraceID: traceID, AgentID: agent.ID, AgentName: agent.Name,
 			TargetType: "ssh", TargetName: hostName, ActionType: "ssh_list_templates",
-			Decision: "deny", RuleHit: "auth.no_policy", ExecStatus: "denied",
-			DurationMs: time.Since(start).Milliseconds(), ResultSummary: err.Error(),
-		})
-		return &ActionResponse{Status: "denied", TraceID: traceID, Decision: "deny", RuleHit: "auth.no_policy", Message: err.Error()}, nil
+			DurationMs: time.Since(start).Milliseconds(),
+		}, err), nil
 	}
 	rules, err := policy.ParseSSHRules(pol.RulesJSON)
 	if err != nil {
@@ -480,13 +494,10 @@ func (g *Gateway) SSHExec(ctx context.Context, agent *db.Agent, in SSHExecInput)
 
 	host, pol, err := g.loadSSHTarget(agent.ID, in.Instance)
 	if err != nil {
-		g.writeAudit(db.AuditLog{
+		return g.targetDenied(agent, db.AuditLog{
 			TraceID: traceID, AgentID: agent.ID, AgentName: agent.Name,
 			TargetType: "ssh", TargetName: in.Instance, ActionType: "ssh_exec", RawInput: rawDisplay,
-			Decision: "deny", RuleHit: "auth.no_policy", ExecStatus: "denied", ResultSummary: err.Error(),
-		})
-		g.recordDenyAndCheckBreaker(agent)
-		return &ActionResponse{Status: "denied", TraceID: traceID, Decision: "deny", RuleHit: "auth.no_policy", Message: err.Error()}, nil
+		}, err), nil
 	}
 
 	rules, err := policy.ParseSSHRules(pol.RulesJSON)

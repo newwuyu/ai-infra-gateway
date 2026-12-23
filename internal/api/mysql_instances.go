@@ -2,7 +2,7 @@ package api
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +11,7 @@ import (
 	"ai-infra-gateway/internal/db"
 	"ai-infra-gateway/internal/executor"
 	"ai-infra-gateway/internal/provision"
+	"ai-infra-gateway/internal/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -142,6 +143,11 @@ func (s *Server) updateMySQLInstance(c *gin.Context) {
 			return
 		}
 	}
+	guard := s.guardMySQLPolicies(c, oldPols...)
+	if guard == nil {
+		return
+	}
+	defer guard.Close()
 	if body.Secret.AdminPassword != "" {
 		sec.AdminPassword = body.Secret.AdminPassword
 		b, err := json.Marshal(sec)
@@ -162,7 +168,7 @@ func (s *Server) updateMySQLInstance(c *gin.Context) {
 	// Commit local DB changes FIRST (instance + disabling/clearing bound policies + invalidating approvals).
 	// Only after the transaction succeeds do we attempt best-effort cleanup on the old remote MySQL target,
 	// so a local save failure can never leave existing active grants deleted.
-	if err := s.gdb.Transaction(func(tx *gorm.DB) error {
+	if err := guard.Commit(true, func(tx *gorm.DB) error {
 		if err := tx.Model(&inst).Updates(updates).Error; err != nil {
 			return err
 		}
@@ -187,6 +193,10 @@ func (s *Server) updateMySQLInstance(c *gin.Context) {
 		}
 		return nil
 	}); err != nil {
+		if errors.Is(err, service.ErrHoldRelease) {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "解除调度暂停失败，实例更新已回滚，请核查后重试"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "更新 MySQL 实例失败"})
 		return
 	}
@@ -223,86 +233,12 @@ func (s *Server) deleteMySQLInstance(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "查询关联策略失败"})
 		return
 	}
-	forcedSkip := false
-	persistedAll := true
-	var orphanUsers []string
-	var dropped []droppedMySQLPolicy
-	if len(pols) > 0 {
-		force := c.Query("force") == "true"
-		orphans, errMsgs, okPersist, d := s.cleanupMySQLPolicies(c.Request.Context(), pols, force)
-		orphanUsers = orphans
-		persistedAll = okPersist
-		dropped = d
-		if len(errMsgs) > 0 {
-			if !force {
-				c.JSON(http.StatusConflict, gin.H{
-					"error":          "清理 MySQL 专属账号失败，已阻止删除实例：" + strings.Join(errMsgs, "；"),
-					"force_required": true,
-					"orphan_users":   orphans,
-				})
-				return
-			}
-			forcedSkip = true
+	s.deleteWithPolicies(c, pols, "删除 MySQL 实例", "delete_mysql_instance_local_failed", func(tx *gorm.DB) error {
+		if err := tx.Where("target_type = 'mysql' AND target_id = ?", id).Delete(&db.Policy{}).Error; err != nil {
+			return err
 		}
-	}
-	tx := s.gdb.Begin()
-	if err := tx.Where("target_type = 'mysql' AND target_id = ?", id).Delete(&db.Policy{}).Error; err != nil {
-		tx.Rollback()
-		msg := "解绑关联策略失败"
-		resp := gin.H{}
-		if note, rFail, allDisabled := s.compensateDroppedMySQLPolicies(dropped, "delete_mysql_instance_local_failed"); note != "" {
-			msg += "（" + note + "）"
-			if rFail {
-				resp["restore_failed"] = true
-				resp["policy_disabled"] = allDisabled
-			}
-		}
-		resp["error"] = msg
-		c.JSON(http.StatusInternalServerError, resp)
-		return
-	}
-	if err := tx.Delete(&db.MySQLInstance{}, "id = ?", id).Error; err != nil {
-		tx.Rollback()
-		msg := "删除 MySQL 实例失败"
-		resp := gin.H{}
-		if note, rFail, allDisabled := s.compensateDroppedMySQLPolicies(dropped, "delete_mysql_instance_local_failed"); note != "" {
-			msg += "（" + note + "）"
-			if rFail {
-				resp["restore_failed"] = true
-				resp["policy_disabled"] = allDisabled
-			}
-		}
-		resp["error"] = msg
-		c.JSON(http.StatusInternalServerError, resp)
-		return
-	}
-	if err := tx.Commit().Error; err != nil {
-		msg := "提交删除事务失败"
-		resp := gin.H{}
-		if note, rFail, allDisabled := s.compensateDroppedMySQLPolicies(dropped, "delete_mysql_instance_local_failed"); note != "" {
-			msg += "（" + note + "）"
-			if rFail {
-				resp["restore_failed"] = true
-				resp["policy_disabled"] = allDisabled
-			}
-		}
-		resp["error"] = msg
-		c.JSON(http.StatusInternalServerError, resp)
-		return
-	}
-	msg := "已删除"
-	resp := gin.H{}
-	if forcedSkip {
-		if persistedAll {
-			msg = "已强制删除本地实例记录（远端 MySQL 账号清理失败，已加入待清理队列）"
-		} else {
-			msg = fmt.Sprintf("已强制删除本地实例记录，但远端清理失败且写入待清理队列失败，请立即手工删除账号: %s", strings.Join(orphanUsers, ", "))
-			resp["cleanup_persist_failed"] = true
-			resp["orphan_users"] = orphanUsers
-		}
-	}
-	resp["message"] = msg
-	c.JSON(http.StatusOK, resp)
+		return tx.Delete(&db.MySQLInstance{}, "id = ?", id).Error
+	})
 }
 
 func (s *Server) provisionMySQLInstance(c *gin.Context) {

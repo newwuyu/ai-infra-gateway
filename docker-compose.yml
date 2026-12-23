@@ -1,33 +1,23 @@
 services:
   ai-gateway:
-    build: .
+    image: ${GATEWAY_IMAGE:-ghcr.io/newwuyu/ai-infra-gateway:latest}
     container_name: ai-infra-gateway
     restart: unless-stopped
     ports:
-      # 默认仅绑定本机回环地址，生产环境请前置 Nginx/Caddy 配置 HTTPS 反向代理
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
     environment:
       PORT: "8080"
-      # 默认 SQLite（零依赖，推荐个人/小团队）
-      DB_DRIVER: "sqlite"
-      DB_DSN: "/app/data/gateway.db"
-
-      # 如需切换到 MySQL 存储网关自身数据，取消下面注释并修改 DSN：
-      # DB_DRIVER: "mysql"
-      # DB_DSN: "gateway:change-me@tcp(mysql:3306)/ai_gateway?charset=utf8mb4&parseTime=True&loc=Local"
-
-      # 建议通过环境变量或独立 secrets 目录挂载主密钥，与 SQLite 数据库物理分离
-      # 旧版升级注意：若此前已有 ./data/master.key，请先将其移动到 ./secrets/master.key，
-      # 或改为 GATEWAY_MASTER_KEY_FILE: "/app/data/master.key"（网关也会拒绝自动覆盖并提示）
-      # 生成方式: openssl rand -hex 32
-      # GATEWAY_MASTER_KEY: ""
-      GATEWAY_MASTER_KEY_FILE: "/app/secrets/master.key"
-
-      # 初始管理员密码（不填则首次启动随机生成并写入 /app/data/initial-admin-password.txt，权限 0600；写入失败将拒绝启动而不打印明文）
-      ADMIN_USERNAME: "admin"
-      # ADMIN_PASSWORD: "ChangeMe123!"
-
+      DB_DRIVER: sqlite
+      DB_DSN: /app/data/gateway.db
+      GATEWAY_MASTER_KEY_FILE: /app/secrets/master.key
+      ADMIN_USERNAME: admin
       APPROVAL_TTL_MINUTES: "5"
     volumes:
       - ./data:/app/data
       - ./secrets:/app/secrets
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      start_period: 5s
+      interval: 15s
+      timeout: 3s
+      retries: 4
