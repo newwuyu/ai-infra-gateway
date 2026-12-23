@@ -117,6 +117,7 @@ export interface MaskRule {
 }
 
 export interface MySQLRules {
+  database_mode?: 'selected' | 'current' | 'dynamic'
   allowed_databases?: string[]
   allowed_statements: string[]
   approval_statements: string[]

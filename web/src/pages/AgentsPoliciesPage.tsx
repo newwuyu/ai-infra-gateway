@@ -66,6 +66,13 @@ function assertStringArray(val: any, field: string) {
   }
 }
 
+const systemSchemas = new Set(['mysql', 'sys', 'information_schema', 'performance_schema'])
+const databaseModes = [
+  ['selected', '指定数据库'],
+  ['current', '全选当前数据库'],
+  ['dynamic', '所有数据库（动态）'],
+] as const
+
 function validateMySQLRulesShape(obj: any) {
   assertStringArray(obj.allowed_statements, 'allowed_statements')
   assertStringArray(obj.approval_statements, 'approval_statements')
@@ -264,8 +271,11 @@ export const AgentsPoliciesPage: React.FC = () => {
     }
     return () => { active = false }
   }, [discoverId])
-  const dbOptions = instance?.default_db ? instance.default_db.split(',') : discovery?.id === discoverId ? discovery.names : []
+  const rawDBs = instance?.default_db ? instance.default_db.split(',') : discovery?.id === discoverId ? discovery.names : []
+  const mode = mysqlDraft?.database_mode || 'selected'
+  const dbOptions = rawDBs.filter((name) => !mysqlDraft?.block_system_schemas || !systemSchemas.has(name.toLowerCase()))
   const chosenDBs = mysqlDraft?.allowed_databases || []
+  const previewDBs = mode === 'selected' || chosenDBs.length ? chosenDBs : dbOptions
   const draftSignature = selectedTarget?.type === 'mysql' ? JSON.stringify(mysqlDraft) : JSON.stringify(sshDraft)
   useEffect(() => {
     dryRunSeq.current += 1
@@ -312,7 +322,7 @@ export const AgentsPoliciesPage: React.FC = () => {
         }
         if (selectedTarget.type === 'mysql') {
           validateMySQLRulesShape(parsed)
-          if (!parsed.allowed_databases && instance?.default_db && dbOptions.length === 1 && activePolicy.enabled) {
+          if (!parsed.database_mode && !parsed.allowed_databases && instance?.default_db && dbOptions.length === 1 && activePolicy.enabled) {
             const db = dbOptions[0]
             parsed.allowed_databases = [db]
             // Preserve the scope of qualified legacy entries when saving the upgraded policy.
@@ -406,7 +416,7 @@ export const AgentsPoliciesPage: React.FC = () => {
     setDraftPreset(presetKey)
     const clone = JSON.parse(JSON.stringify(presets[presetKey]))
     if (selectedTarget.type === 'mysql') {
-      setMysqlDraft({ ...clone, allowed_databases: chosenDBs })
+      setMysqlDraft({ ...clone, database_mode: mode, allowed_databases: chosenDBs.filter((d) => !clone.block_system_schemas || !systemSchemas.has(d.toLowerCase())) })
       setSshDraft(null)
     } else {
       setSshDraft(clone)
@@ -428,7 +438,7 @@ export const AgentsPoliciesPage: React.FC = () => {
       setPolicyErr('存在未提交的标签草稿（请先按回车或点击「添加」确认），已阻止保存')
       return
     }
-    if (selectedTarget.type === 'mysql' && draftEnabled && !chosenDBs.length) {
+    if (selectedTarget.type === 'mysql' && draftEnabled && mode === 'selected' && !chosenDBs.length) {
       setPolicyErr('请至少选择一个授权数据库')
       return
     }
@@ -515,6 +525,8 @@ export const AgentsPoliciesPage: React.FC = () => {
       const res = await apiFetch<{ result: EvalResult }>('/policies/dry-run', {
         method: 'POST',
         body: JSON.stringify({
+          target_id: selectedTarget.id,
+          agent_id: selectedAgentId,
           target_type: selectedTarget.type,
           rules_json: JSON.stringify(rulesObj),
           input: isTplMode ? '' : dryInput,
@@ -735,8 +747,34 @@ export const AgentsPoliciesPage: React.FC = () => {
                     <button onClick={() => applyPreset('mysql_rw_approval')} className="rounded-md border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-50">只读 + 增删改需审批</button>
                   </div>
                   <fieldset className="space-y-2 text-xs text-slate-700">
-                    <legend className="font-semibold">授权数据库（必选，可多选）</legend>
-                    {discoverId && discovery?.id !== discoverId ? <p>正在读取数据库列表…</p> : dbOptions.length ? (
+                    <legend className="font-semibold">授权数据库</legend>
+                    <div className="flex flex-wrap gap-4">
+                      {databaseModes.map(([key, label]) => (
+                        <label key={key} className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input type="radio" name="database_mode" checked={mode === key}
+                            onChange={() => {
+                              setTagDraft('allowed_databases', '')
+                              setMysqlDraft({ ...mysqlDraft, database_mode: key, allowed_databases: [] })
+                            }} />
+                          {label}
+                        </label>
+                      ))}
+                    </div>
+                    {mode !== 'selected' ? (
+                      <div className="rounded-lg bg-slate-50 p-3 space-y-2">
+                        {mode === 'dynamic' ? (
+                          <p>每分钟检查实例范围内的数据库，自动同步新增和移除的库。表权限仍然生效。</p>
+                        ) : (
+                          <p>保存时固定数据库清单，以后新增的库不会自动授权。
+                            {chosenDBs.length > 0 && <button type="button" className="ml-2 text-indigo-600"
+                              onClick={() => setMysqlDraft({ ...mysqlDraft, allowed_databases: [] })}>保存时重新全选</button>}
+                          </p>
+                        )}
+                        <p className="break-all text-slate-600">
+                          {chosenDBs.length ? '已保存的清单' : '可选范围预览（以服务端同步为准）'} · {previewDBs.join('、') || '暂无数据库'}
+                        </p>
+                      </div>
+                    ) : discoverId && discovery?.id !== discoverId ? <p>正在读取数据库列表…</p> : dbOptions.length ? (
                       <div className="flex max-h-48 overflow-auto flex-wrap gap-3">
                         {Array.from(new Set([...dbOptions, ...chosenDBs])).map((name) => (
                           <label key={name} className="flex items-center gap-1">
@@ -747,13 +785,15 @@ export const AgentsPoliciesPage: React.FC = () => {
                           </label>
                         ))}
                       </div>
+                    ) : rawDBs.length ? (
+                      <p className="text-slate-500">排除系统库后暂无可选数据库。</p>
                     ) : (
                       <TagInput values={chosenDBs} color="indigo" placeholder="暂无可选列表，请输入数据库名并按回车添加"
                         resetKey={`${selectedAgentId}:${selectedKey}`}
                         onDraftChange={(d) => setTagDraft('allowed_databases', d)}
                         onChange={(v) => setMysqlDraft({ ...mysqlDraft, allowed_databases: v })} />
                     )}
-                    <p className="text-slate-500">首个选中的库为默认库{chosenDBs.length ? `（${chosenDBs[0]}）` : ''}。表名适用于所有已选库，可用 库名.表名 限定单库。</p>
+                    <p className="text-slate-500">首个授权库为默认库{chosenDBs.length ? `（${chosenDBs[0]}）` : ''}。表名适用于所有已选库，可用 库名.表名 限定单库。</p>
                   </fieldset>
 
                   <div className="rounded-xl border border-slate-200 overflow-hidden">
@@ -832,8 +872,11 @@ export const AgentsPoliciesPage: React.FC = () => {
                       改删强制 WHERE
                     </label>
                     <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-4">
-                      <input type="checkbox" checked={Boolean(mysqlDraft.block_system_schemas)} onChange={(e) => setMysqlDraft({ ...mysqlDraft, block_system_schemas: e.target.checked })} className="rounded border-slate-300 text-indigo-600" />
-                      禁查系统库
+                      <input type="checkbox" checked={Boolean(mysqlDraft.block_system_schemas)} onChange={(e) => setMysqlDraft({
+                        ...mysqlDraft, block_system_schemas: e.target.checked,
+                        allowed_databases: e.target.checked ? chosenDBs.filter((d) => !systemSchemas.has(d.toLowerCase())) : chosenDBs,
+                      })} className="rounded border-slate-300 text-indigo-600" />
+                      排除系统库
                     </label>
                   </div>
 

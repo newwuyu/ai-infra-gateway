@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -858,7 +859,13 @@ func (s *Server) commitPolicyUpdate(guard *service.AccessGuard, pol db.Policy, u
 		if res.RowsAffected == 0 {
 			return gorm.ErrRecordNotFound
 		}
-		if !enabled || !pol.Enabled || held {
+		scopeChanged := false
+		if raw, ok := updates["rules_json"].(string); ok && pol.TargetType == "mysql" && raw != pol.RulesJSON {
+			before, _ := policy.ParseMySQLRules(pol.RulesJSON)
+			after, _ := policy.ParseMySQLRules(raw)
+			scopeChanged = before.DatabaseMode != after.DatabaseMode || !slices.Equal(before.AllowedDatabases, after.AllowedDatabases)
+		}
+		if !enabled || !pol.Enabled || held || scopeChanged {
 			if err := tx.Model(&db.ApprovalRequest{}).
 				Where("agent_id = ? AND target_type = ? AND target_id = ? AND status IN ?", pol.AgentID, pol.TargetType, pol.TargetID, []string{"pending", "approved"}).
 				Updates(map[string]any{"status": "expired", "comment": "策略授权状态已变更，原审批作废"}).Error; err != nil {
@@ -971,6 +978,14 @@ func (s *Server) upsertPolicy(c *gin.Context) {
 	polID := existing.ID
 	if isNew {
 		polID = uuid.NewString()
+	}
+
+	if mysqlInst != nil && enabled {
+		norm, err = s.resolveDatabaseRules(c.Request.Context(), mysqlInst, norm, existing.RulesJSON)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 	}
 
 	// For MySQL policies: only provision active native accounts when enabled == true.
@@ -1269,6 +1284,13 @@ func (s *Server) updatePolicy(c *gin.Context) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "该 MySQL 实例尚未通过建号/授权纳管检测，禁止同步或启用权限策略"})
 				return
 			}
+			resolved, resolveErr := s.resolveDatabaseRules(c.Request.Context(), &inst, effectiveRules, pol.RulesJSON)
+			if resolveErr != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": resolveErr.Error()})
+				return
+			}
+			effectiveRules = resolved
+			updates["rules_json"] = resolved
 			syncedInst = &inst
 			var provEnc, provMeta, syncErr string
 			var code int
@@ -1421,6 +1443,23 @@ func (s *Server) dryRunPolicy(c *gin.Context) {
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数无效"})
 		return
+	}
+	if strings.EqualFold(strings.TrimSpace(body.TargetType), "mysql") && body.TargetID != "" && body.RulesJSON != "" {
+		var m db.MySQLInstance
+		if err := s.gdb.First(&m, "id = ?", body.TargetID).Error; err != nil || !m.Ready {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "实例未就绪"})
+			return
+		}
+		var old db.Policy
+		if body.AgentID != "" {
+			s.gdb.First(&old, "target_type = ? AND agent_id = ? AND target_id = ?", "mysql", body.AgentID, body.TargetID)
+		}
+		resolved, err := s.resolveDatabaseRules(c.Request.Context(), &m, body.RulesJSON, old.RulesJSON)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		body.RulesJSON = resolved
 	}
 	res, err := s.gw.DryRun(body)
 	if err != nil {

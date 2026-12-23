@@ -53,6 +53,7 @@ type PathRule struct {
 // Native table/DML isolation is enforced in the MySQL engine via auto-provisioned
 // least-privilege accounts (agw_ro_* / agw_rw_*).
 type MySQLRules struct {
+	DatabaseMode       string     `json:"database_mode,omitempty"`
 	AllowedDatabases   []string   `json:"allowed_databases,omitempty"`
 	AllowedStatements  []string   `json:"allowed_statements"`
 	ApprovalStatements []string   `json:"approval_statements"`
@@ -385,6 +386,11 @@ func ParseMySQLRules(raw string) (MySQLRules, error) {
 		return r, err
 	}
 
+	switch r.DatabaseMode {
+	case "", DatabaseSelected, DatabaseCurrent, DatabaseDynamic:
+	default:
+		return r, fmt.Errorf("未知数据库授权模式 %q", r.DatabaseMode)
+	}
 	r.AllowedStatements = upperUnique(r.AllowedStatements)
 	allowedSet := make(map[string]bool, len(r.AllowedStatements))
 	for _, s := range r.AllowedStatements {

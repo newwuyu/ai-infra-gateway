@@ -176,7 +176,7 @@ func (g *Gateway) ListInstances(agent *db.Agent) ([]AuthorizedTargetView, error)
 				continue
 			}
 			names, err := rules.Databases(m.DefaultDB, true)
-			if err != nil {
+			if err != nil || len(names) == 0 {
 				continue
 			}
 			out = append(out, AuthorizedTargetView{
@@ -282,6 +282,9 @@ func (g *Gateway) MySQLSchema(ctx context.Context, agent *db.Agent, instanceName
 	if err != nil {
 		return nil, err
 	}
+	if _, err := rules.BindDatabases(inst.DefaultDB); err != nil {
+		return g.targetDenied(agent, db.AuditLog{TraceID: traceID, AgentID: agent.ID, AgentName: agent.Name, TargetType: "mysql", TargetID: inst.ID, TargetName: inst.Name, ActionType: "mysql_schema", RawInput: table}, err), nil
+	}
 	schema, err := executor.GetMySQLSchema(ctx, g.cipher, inst, pol, table, rules)
 	dur := time.Since(start).Milliseconds()
 	if err != nil {
@@ -335,7 +338,7 @@ func (g *Gateway) MySQLQuery(ctx context.Context, agent *db.Agent, in MySQLQuery
 	}
 	rules, err = rules.BindDatabases(inst.DefaultDB)
 	if err != nil {
-		return nil, err
+		return g.targetDenied(agent, db.AuditLog{TraceID: traceID, AgentID: agent.ID, AgentName: agent.Name, TargetType: "mysql", TargetID: inst.ID, TargetName: inst.Name, ActionType: "mysql_query", RawInput: in.SQL}, err), nil
 	}
 	ev := policy.EvaluateMySQL(in.SQL, rules)
 	if ev.Decision == policy.DecisionDeny {

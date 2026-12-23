@@ -125,3 +125,52 @@ func TestLegacySingleDatabaseCase(t *testing.T) {
 		t.Fatal("foreign database accepted")
 	}
 }
+
+func TestDatabaseModeExpansion(t *testing.T) {
+	if _, err := ParseMySQLRules(`{"database_mode":"invalid"}`); err == nil {
+		t.Fatal("unknown mode accepted")
+	}
+	visible := []string{"mysql", "sys", "information_schema", "PERFORMANCE_SCHEMA", "Sales", "sales", "orders", "orders", "bad.name"}
+	for _, mode := range []string{DatabaseCurrent, DatabaseDynamic} {
+		r, err := ParseMySQLRules(`{"database_mode":"` + mode + `","allowed_statements":["SELECT"]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(scope string, prior, want []string) {
+			t.Helper()
+			got, err := r.ExpandDatabases(scope, visible, prior)
+			if err != nil || !slices.Equal(got.AllowedDatabases, want) {
+				t.Errorf("%s %q want %v, got %v: %v", mode, scope, want, got.AllowedDatabases, err)
+			}
+		}
+		check("", nil, []string{"Sales", "orders", "sales"})
+		check("orders,Sales,mysql,missing", []string{"outside", "Sales"}, []string{"Sales", "orders"})
+		r.BlockSystemSchemas = false
+		check("sales,mysql", nil, []string{"sales", "mysql"})
+	}
+	r := DefaultMySQLRORules()
+	r.DatabaseMode = DatabaseCurrent
+	if _, err := r.ExpandDatabases("", []string{"sys"}, nil); err == nil {
+		t.Fatal("accepted empty snapshot")
+	}
+	r.DatabaseMode = DatabaseDynamic
+	r.AllowedTables = []string{"Sales.orders"}
+	r, err := r.ExpandDatabases("Sales,sales", []string{"sales"}, nil)
+	if err != nil || len(r.AllowedDatabases) != 0 {
+		t.Fatal(r, err)
+	}
+	if _, err = r.BindDatabases("Sales"); err == nil {
+		t.Fatal("empty dynamic list fell back to legacy database")
+	}
+	if ev := EvaluateMySQL("SELECT * FROM Sales.orders", r); ev.Decision != DecisionDeny {
+		t.Fatal(ev)
+	}
+	r, err = r.ExpandDatabases("Sales,sales", visible, nil)
+	if err != nil || !slices.Equal(r.AllowedDatabases, []string{"Sales"}) {
+		t.Fatal(r, err)
+	}
+	r.BlockedTables = []string{"outside.customers"}
+	if _, err = r.ExpandDatabases("Sales,sales", visible, nil); err == nil {
+		t.Fatal("accepted out-of-scope table rule")
+	}
+}

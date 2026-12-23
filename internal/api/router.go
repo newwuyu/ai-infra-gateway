@@ -36,6 +36,7 @@ type Server struct {
 	runnerFetcher    func(arch string) ([]byte, error)
 	sshProvisioner   func(context.Context, *db.SSHHost, *db.SSHHostSecret, func(string) ([]byte, error)) (*provision.SSHProvisionResult, error)
 	sshRunnerChecker func(context.Context, *db.SSHHost, *db.SSHHostSecret) (*landlock.CheckResult, error)
+	mysqlDatabases   func(context.Context, *db.MySQLInstance, string) ([]string, error)
 	mysqlSyncer      func(context.Context, *db.MySQLInstance, string, string, policy.MySQLRules, *db.MySQLProvisionedSecret) (*db.MySQLProvisionedSecret, error)
 	mysqlDropper     func(context.Context, *db.MySQLInstance, string, string) error
 	mysqlUserDropper func(context.Context, *db.MySQLInstance, string, []string) error
@@ -60,6 +61,7 @@ func NewServer(gdb *gorm.DB, cipher *crypto.Cipher, jwtSecret []byte, appSvc *ap
 		runnerFetcher:    webui.RunnerBinary,
 		sshProvisioner:   provision.ProvisionSSHHost,
 		sshRunnerChecker: provision.CheckSSHHostRunner,
+		mysqlDatabases:   provision.ListMySQLDatabases,
 		mysqlSyncer:      provision.SyncMySQLPolicyUsers,
 		mysqlUserDropper: provision.DropMySQLUsers,
 		trustedProxies:   []string{"127.0.0.1", "::1"},

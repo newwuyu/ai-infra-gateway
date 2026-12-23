@@ -71,6 +71,9 @@ func checkTableAccess(qual string, rules MySQLRules) (string, string) {
 
 // EvaluateMySQL parses sql using AST and evaluates it against rules.
 func EvaluateMySQL(rawSQL string, rules MySQLRules) EvalResult {
+	if rules.DatabaseMode != "" && len(rules.AllowedDatabases) == 0 {
+		return EvalResult{Decision: DecisionDeny, RuleHit: "mysql.database_not_allowed", Reason: "当前没有可访问的数据库"}
+	}
 	sqlStr := strings.TrimSpace(rawSQL)
 	if sqlStr == "" {
 		return EvalResult{

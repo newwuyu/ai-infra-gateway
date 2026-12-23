@@ -340,7 +340,7 @@ func (s *Server) listInstanceDatabases(c *gin.Context) {
 		return
 	}
 	defer crypto.ZeroBytes(raw)
-	names, err := provision.ListMySQLDatabases(c.Request.Context(), &inst, sec.AdminPassword)
+	names, err := s.mysqlDatabases(c.Request.Context(), &inst, sec.AdminPassword)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "读取数据库列表失败"})
 		return
